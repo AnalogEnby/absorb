@@ -19,6 +19,7 @@ import '../services/server_task_tracker.dart';
 import '../services/socket_service.dart';
 import '../services/sleep_timer_service.dart';
 import '../services/audiobookshelf_update_service.dart';
+import '../fork/dev_update_check.dart'; // fork-only
 import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:cached_network_image_platform_interface/cached_network_image_platform_interface.dart'
@@ -1028,6 +1029,7 @@ class _AppShellState extends State<AppShell>
   }
 
   void _checkForUpdate() async {
+    unawaited(ForkDevUpdateCheck.run(context)); // fork-only dev build check
     if (!UpdateCheckerService.updatesFromGitHub) return;
     final includePreReleases = await PlayerSettings.getIncludePreReleases();
     final watch = WatchUpdateService.sync();
