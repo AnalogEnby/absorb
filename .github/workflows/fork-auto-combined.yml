@@ -1,0 +1,235 @@
+name: Fork auto dev APK
+
+# Keeps "Absorb Dev" in step with upstream while our pull requests are open.
+#
+# Every 6 hours it looks at the newest release or pre-release of pounat/absorb and
+# at the heads of our branches. When any of them changed since the last build,
+# it makes the branch combined/auto from the upstream release tag, merges our
+# feature branches and the fork-only update check into it, builds the dev APK
+# and publishes it as pre-release combined-N. The app compares N with the
+# number it was built with and offers the new APK on launch.
+#
+# A merge conflict fails the run once and is then skipped until something
+# changes, so it doesn't fail every run. Start a run by hand with "force" to
+# rebuild even when nothing changed.
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if nothing changed"
+        type: boolean
+        default: false
+
+concurrency:
+  group: fork-auto-combined
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: pounat/absorb
+  BRANCHES: feature/download-speed-eta feature/library-list-view fork/dev-update-check
+  COMBINED: combined/auto
+  KEEP_RELEASES: "8"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+
+    steps:
+      - name: Find upstream release and branch heads
+        id: state
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          # Newest non-draft release, pre-releases included.
+          read -r TAG PRE < <(gh api "repos/$UPSTREAM/releases?per_page=20" \
+            --jq '[.[] | select(.draft | not)] | sort_by(.published_at) | last | "\(.tag_name) \(.prerelease)"')
+          [ -n "$TAG" ] || { echo "No upstream release found"; exit 1; }
+          STATE="upstream=$TAG"
+          for B in $BRANCHES; do
+            SHA=$(gh api "repos/$GITHUB_REPOSITORY/branches/$B" --jq .commit.sha)
+            STATE="$STATE $B=${SHA::12}"
+          done
+          LAST=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" \
+            --jq '[.[] | select(.tag_name | startswith("combined-"))][0].body // ""' \
+            | sed -n 's/.*<!-- state: \(.*\) -->.*/\1/p')
+          HASH=$(echo -n "$STATE" | sha256sum | cut -c1-16)
+          echo "Upstream: $TAG (prerelease: $PRE)"
+          echo "Now:  $STATE"
+          echo "Last: $LAST"
+          {
+            echo "tag=$TAG"
+            echo "pre=$PRE"
+            echo "state=$STATE"
+            echo "hash=$HASH"
+            if [ "$STATE" != "$LAST" ] || [ "$FORCE" = "true" ]; then echo "changed=true"; else echo "changed=false"; fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Skip if this state already failed to merge
+        id: failed
+        if: steps.state.outputs.changed == 'true' && inputs.force != true
+        uses: actions/cache/restore@v4
+        with:
+          path: merge-failed.txt
+          key: combined-merge-failed-${{ steps.state.outputs.hash }}
+          lookup-only: true
+
+      - name: Decide
+        id: go
+        run: |
+          if [ "${{ steps.state.outputs.changed }}" = "true" ] && [ "${{ steps.failed.outputs.cache-hit }}" != "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Nothing new to build."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v5
+        if: steps.go.outputs.build == 'true'
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream release and our branches
+        id: merge
+        if: steps.go.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.state.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$TAG:refs/tags/upstream-$TAG"
+          git checkout -B "$COMBINED" "upstream-$TAG"
+          : > merged.txt
+          for B in $BRANCHES; do
+            if ! git merge --no-edit -m "Merge $B into $COMBINED" "origin/$B"; then
+              echo "::error::Merge conflict: $B on top of upstream $TAG"
+              git diff --name-only --diff-filter=U | sed 's/^/  conflict: /'
+              git merge --abort
+              echo "$B" > merge-failed.txt
+              exit 1
+            fi
+            echo "- \`$B\` at $(git rev-parse --short "origin/$B"): $(git log -1 --format=%s "origin/$B")" >> merged.txt
+          done
+          SHA=$(git rev-parse HEAD)
+          # The Actions token may not push commits that touch workflow files,
+          # which upstream commits sometimes do. Then push a one-commit
+          # snapshot of the same code on top of our main instead, with
+          # main's .github folder so it changes no workflow.
+          if ! git push --force origin "$COMBINED"; then
+            echo "::warning::Pushing the merge history was refused, pushing a snapshot instead"
+            git read-tree HEAD
+            git rm -r --cached -q .github
+            git read-tree --prefix=.github/ origin/main:.github
+            TREE=$(git write-tree)
+            git reset -q
+            SHA=$(git commit-tree "$TREE" -p origin/main -F - <<MSG
+          Snapshot of upstream $TAG with our branches merged
+
+          $(cat merged.txt)
+          MSG
+          )
+            git push --force origin "$SHA:refs/heads/$COMBINED"
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Remember the merge conflict
+        if: failure() && steps.merge.outcome == 'failure'
+        uses: actions/cache/save@v4
+        with:
+          path: merge-failed.txt
+          key: combined-merge-failed-${{ steps.state.outputs.hash }}
+
+      - uses: actions/setup-java@v5
+        if: steps.go.outputs.build == 'true'
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Read Flutter version
+        id: flutter
+        if: steps.go.outputs.build == 'true'
+        run: echo "version=$(cat .flutter-version)" >> "$GITHUB_OUTPUT"
+
+      - uses: subosito/flutter-action@v2
+        if: steps.go.outputs.build == 'true'
+        with:
+          flutter-version: ${{ steps.flutter.outputs.version }}
+          channel: stable
+          cache: true
+
+      - name: Restore test signing key
+        id: key
+        if: steps.go.outputs.build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/fork-dev-key.jks
+          key: fork-dev-signing-key-v1
+
+      - name: Make test signing key
+        if: steps.go.outputs.build == 'true' && steps.key.outputs.cache-hit != 'true'
+        run: |
+          keytool -genkeypair -v -keystore ~/fork-dev-key.jks -alias dev \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass forkdev -keypass forkdev -dname "CN=Absorb fork dev build"
+
+      - name: Set up signing
+        if: steps.go.outputs.build == 'true'
+        run: |
+          cat > android/key.properties <<PROPS
+          storePassword=forkdev
+          keyPassword=forkdev
+          keyAlias=dev
+          storeFile=$HOME/fork-dev-key.jks
+          PROPS
+
+      - name: Build APK
+        if: steps.go.outputs.build == 'true'
+        run: flutter build apk --release --flavor dev --dart-define=FORK_DEV_BUILD=${{ github.run_number }}
+
+      - name: Publish as pre-release
+        if: steps.go.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.state.outputs.tag }}
+          PRE: ${{ steps.state.outputs.pre }}
+          STATE: ${{ steps.state.outputs.state }}
+          SHA: ${{ steps.merge.outputs.sha }}
+        run: |
+          set -euo pipefail
+          N="${{ github.run_number }}"
+          APK=$(ls build/app/outputs/flutter-apk/*.apk build/app/outputs/apk/dev/release/*.apk 2>/dev/null | grep -v -- '-debug' | head -1)
+          [ -n "$APK" ] || { echo "No APK found"; ls -R build/app/outputs; exit 1; }
+          cp "$APK" "absorb-dev-combined-$N.apk"
+          KIND=$([ "$PRE" = "true" ] && echo "pre-release" || echo "release")
+          {
+            echo "Absorb Dev build $N: upstream $KIND \`$TAG\` with our branches merged."
+            echo
+            cat merged.txt
+            echo
+            echo "Installs beside the official app. Builds from $N on offer newer builds on launch."
+            echo
+            echo "<!-- state: $STATE -->"
+          } > notes.md
+          gh release create "combined-$N" "absorb-dev-combined-$N.apk" \
+            --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease \
+            --title "Absorb Dev $N ($TAG + PRs)" --notes-file notes.md
+
+      - name: Remove old combined builds
+        if: steps.go.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '[.[] | select(.tag_name | startswith("combined-"))] | sort_by(.created_at) | reverse | .[(env.KEEP_RELEASES | tonumber):] | .[].tag_name' \
+          | while read -r OLD; do
+              echo "Removing $OLD"
+              gh release delete "$OLD" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+            done
