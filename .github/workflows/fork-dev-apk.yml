@@ -1,0 +1,84 @@
+name: Fork test APK
+
+# Builds an "Absorb Dev" APK from any branch of this fork and publishes it as
+# a pre-release, so it can be downloaded straight onto a phone. The dev flavor
+# has its own app id, so it installs beside the official Absorb app.
+#
+# Signing uses a throwaway key that is kept in the Actions cache. If the cache
+# ever expires a new key is made, and the next APK only installs after the old
+# "Absorb Dev" has been uninstalled.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch to build"
+        required: true
+        default: feature/download-speed-eta
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Read Flutter version
+        id: flutter
+        run: echo "version=$(cat .flutter-version)" >> "$GITHUB_OUTPUT"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ steps.flutter.outputs.version }}
+          channel: stable
+          cache: true
+
+      - name: Restore test signing key
+        id: key
+        uses: actions/cache@v4
+        with:
+          path: ~/fork-dev-key.jks
+          key: fork-dev-signing-key-v1
+
+      - name: Make test signing key
+        if: steps.key.outputs.cache-hit != 'true'
+        run: |
+          keytool -genkeypair -v -keystore ~/fork-dev-key.jks -alias dev \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass forkdev -keypass forkdev -dname "CN=Absorb fork dev build"
+
+      - name: Set up signing
+        run: |
+          cat > android/key.properties <<PROPS
+          storePassword=forkdev
+          keyPassword=forkdev
+          keyAlias=dev
+          storeFile=$HOME/fork-dev-key.jks
+          PROPS
+
+      - name: Build APK
+        run: flutter build apk --release --flavor dev
+
+      - name: Publish as pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ inputs.ref }}
+        run: |
+          APK=$(ls build/app/outputs/flutter-apk/*.apk build/app/outputs/apk/dev/release/*.apk 2>/dev/null | grep -v -- '-debug' | head -1)
+          [ -n "$APK" ] || { echo "No APK found"; ls -R build/app/outputs; exit 1; }
+          TAG="dev-${GITHUB_RUN_NUMBER}"
+          cp "$APK" "absorb-dev-${GITHUB_RUN_NUMBER}.apk"
+          gh release create "$TAG" "absorb-dev-${GITHUB_RUN_NUMBER}.apk" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Test build ${GITHUB_RUN_NUMBER} ($REF)" \
+            --notes "Absorb Dev built from \`$REF\` at ${GITHUB_SHA::7}. Installs beside the official app."
