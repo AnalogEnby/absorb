@@ -29,7 +29,7 @@ concurrency:
 
 env:
   UPSTREAM: pounat/absorb
-  BRANCHES: feature/download-speed-eta feature/library-list-view fork/dev-update-check
+  BRANCHES: feature/download-speed-eta feature/library-list-view feature/combined-chapter-bar fork/dev-update-check
   COMBINED: combined/auto
   KEEP_RELEASES: "8"
 
