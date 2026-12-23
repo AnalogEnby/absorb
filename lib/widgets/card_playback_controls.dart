@@ -90,7 +90,7 @@ class _ExpressiveStepButtonState extends State<_ExpressiveStepButton> {
       // Previous is the round one, next the squarer one; pressing morphs both
       // to a pill and squeezes them a little.
       final radius = _down ? pill : (widget.next ? height * 0.28 : pill);
-      final width = height * (_down ? 1.25 : 1.1);
+      final width = height * (_down ? 1.1 : 0.98);
       return Semantics(
         button: true,
         label: widget.label ??
@@ -98,7 +98,7 @@ class _ExpressiveStepButtonState extends State<_ExpressiveStepButton> {
                 ? AppLocalizations.of(context)!.nextChapterTooltip
                 : AppLocalizations.of(context)!.previousChapterTooltip),
         child: SizedBox(
-          width: height * 1.25,
+          width: height * 1.1,
           child: Center(
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
