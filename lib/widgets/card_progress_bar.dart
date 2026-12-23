@@ -639,24 +639,51 @@ class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsB
               if (widget.chapterTrailing != null) ...[const SizedBox(width: 5), widget.chapterTrailing!],
             ])),
             // Time labels below pill — update during drag
-            Padding(padding: EdgeInsets.only(top: widget.compact ? 1 : 3), child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(_fmt(_chapterDragValue != null ? (_chapterDragValue! * chapterDur) / speedDiv : chapterElapsed),
-                  style: tt.labelSmall?.copyWith(
-                    color: _chapterDragValue != null ? widget.accent : cs.onSurface.withValues(alpha: 0.54),
-                    fontSize: 11 * _progressTextScale, fontWeight: FontWeight.w600,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    shadows: [Shadow(color: Theme.of(context).brightness == Brightness.dark ? Colors.black.withValues(alpha: 0.5) : Colors.white.withValues(alpha: 0.5), blurRadius: 3)])),
-                if (_chapterDragValue != null && _chapterScrubSpeed < 1.0) Text(_scrubSpeedLabel(l, _chapterScrubSpeed), style: tt.labelSmall?.copyWith(color: widget.accent, fontSize: 11, fontWeight: FontWeight.w500)),
-                Text('-${_fmt(_chapterDragValue != null ? ((1.0 - _chapterDragValue!) * chapterDur) / speedDiv : chapterRemaining)}',
-                  style: tt.labelSmall?.copyWith(
-                    color: _chapterDragValue != null ? widget.accent : cs.onSurface.withValues(alpha: 0.5),
-                    fontSize: 11 * _progressTextScale, fontWeight: FontWeight.w500,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    shadows: [Shadow(color: Theme.of(context).brightness == Brightness.dark ? Colors.black.withValues(alpha: 0.5) : Colors.white.withValues(alpha: 0.5), blurRadius: 3)])),
-              ],
-            )),
+            Padding(padding: EdgeInsets.only(top: widget.compact ? 1 : 3), child: Builder(builder: (context) {
+              final dragging = _chapterDragValue != null;
+              final shadows = [Shadow(color: (Theme.of(context).brightness == Brightness.dark ? Colors.black : Colors.white).withValues(alpha: 0.5), blurRadius: 3)];
+              final elapsedLabel = Text(_fmt(dragging ? (_chapterDragValue! * chapterDur) / speedDiv : chapterElapsed),
+                style: tt.labelSmall?.copyWith(
+                  color: dragging ? widget.accent : cs.onSurface.withValues(alpha: 0.54),
+                  fontSize: 11 * _progressTextScale, fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  shadows: shadows));
+              final remainingLabel = Text('-${_fmt(dragging ? ((1.0 - _chapterDragValue!) * chapterDur) / speedDiv : chapterRemaining)}',
+                style: tt.labelSmall?.copyWith(
+                  color: dragging ? widget.accent : cs.onSurface.withValues(alpha: 0.5),
+                  fontSize: 11 * _progressTextScale, fontWeight: FontWeight.w500,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  shadows: shadows));
+              final scrubLabel = dragging && _chapterScrubSpeed < 1.0
+                  ? Text(_scrubSpeedLabel(l, _chapterScrubSpeed), style: tt.labelSmall?.copyWith(color: widget.accent, fontSize: 11, fontWeight: FontWeight.w500))
+                  : null;
+              if (!combinedActive || totalDur <= 0) {
+                return Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [elapsedLabel, if (scrubLabel != null) scrubLabel, remainingLabel],
+                );
+              }
+              // The whole book: how far in, and time left at the current speed.
+              // It follows the finger while scrubbing.
+              final bookPos = (dragging ? chapterStart + _chapterDragValue! * chapterDur : posS).clamp(0.0, totalDur);
+              final bookLabel = Text(
+                '${(bookPos / totalDur * 100).floor()}% • ${_fmt((totalDur - bookPos) / speedDiv)}',
+                maxLines: 1,
+                style: tt.labelSmall?.copyWith(
+                  color: cs.onSurface.withValues(alpha: 0.7),
+                  fontSize: 11 * _progressTextScale, fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  shadows: shadows));
+              // Equal sides hold the middle in place whatever the chapter
+              // times do, and equal-width digits keep the text itself still.
+              return Row(children: [
+                Expanded(child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerLeft, child: elapsedLabel)),
+                const SizedBox(width: 6),
+                scrubLabel ?? bookLabel,
+                const SizedBox(width: 6),
+                Expanded(child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerRight, child: remainingLabel)),
+              ]);
+            })),
             ], // end showChapterBar
           ]),
         );
