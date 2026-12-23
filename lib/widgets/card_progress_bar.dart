@@ -663,11 +663,11 @@ class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsB
                   children: [elapsedLabel, if (scrubLabel != null) scrubLabel, remainingLabel],
                 );
               }
-              // The whole book: time left at the current speed, and how far in.
+              // The whole book: how far in, and time left at the current speed.
               // It follows the finger while scrubbing.
               final bookPos = (dragging ? chapterStart + _chapterDragValue! * chapterDur : posS).clamp(0.0, totalDur);
               final bookLabel = Text(
-                '${_fmt((totalDur - bookPos) / speedDiv)} • ${(bookPos / totalDur * 100).floor()}%',
+                '${(bookPos / totalDur * 100).floor()}% • ${_fmt((totalDur - bookPos) / speedDiv)}',
                 maxLines: 1,
                 style: tt.labelSmall?.copyWith(
                   color: cs.onSurface.withValues(alpha: 0.7),
