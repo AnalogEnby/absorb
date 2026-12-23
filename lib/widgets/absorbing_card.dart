@@ -1495,6 +1495,10 @@ class AbsorbingCardState extends State<AbsorbingCard>
     // A chapterless book gets the same single-bar look as a chapterless
     // podcast: no top book bar, just the scrubber bar carrying the title.
     final showBookBar = _chapters.isNotEmpty;
+    // With chapters, the phone player shows one combined chapter timeline under
+    // the cover instead of a book bar above it and a chapter bar below.
+    final combinedBar = showBookBar && !AppPlatform.isTv &&
+        widget.presentation != AbsorbingCardPresentation.desktop;
     final desktopPresentation = widget.presentation == AbsorbingCardPresentation.desktop;
     // 0 as the card in its slot, rising to 1 as it grows into the full player.
     final g = _growth(context);
@@ -1669,7 +1673,7 @@ class AbsorbingCardState extends State<AbsorbingCard>
           final gridScale = 1 + 0.25 * growG;
           final grownBy = !_lifted ? null : wide ? 0.0 : g * (MediaQuery.sizeOf(context).width - _slotWidth);
 
-          final statsRow = ValueListenableBuilder<bool>(
+          final Widget statsRow = combinedBar ? const SizedBox.shrink() : ValueListenableBuilder<bool>(
                 valueListenable: _edgeBarExpanded,
                 builder: (_, expanded, child) => AnimatedOpacity(
                   opacity: expanded ? 0.0 : 1.0,
@@ -1993,13 +1997,14 @@ class AbsorbingCardState extends State<AbsorbingCard>
 
           // The desktop player only draws a chapter bar for a book that
           // lists its chapters.
-          final chapterStepsOnBar = _chapterButtonsOnBar &&
+          final chapterStepsOnBar = (_chapterButtonsOnBar || combinedBar) &&
               !AppPlatform.isTv &&
               (_chapters.isNotEmpty ||
                   (!desktopPresentation && _isActive && widget.player.chapters.isNotEmpty));
           final canStepChapter = _isCastingThis || _isActive;
           Widget chapterStep(bool next) => CardChapterStepButton(
                 next: next,
+                expressive: combinedBar,
                 onTap: !canStepChapter
                     ? null
                     : _isCastingThis
@@ -2011,7 +2016,7 @@ class AbsorbingCardState extends State<AbsorbingCard>
 
           final scrubberBar = Padding(
                   padding: EdgeInsets.symmetric(horizontal: 20 * (1 - edgeG)),
-                  child: CardDualProgressBar(chapterLeading: chapterStepsOnBar ? chapterStep(false) : null, chapterTrailing: chapterStepsOnBar ? chapterStep(true) : null, grow: alignG, edgeAlign: edgeG, grownInset: grownInset, player: widget.player, accent: accent, isActive: _isActive, staticProgress: (_isPodcastEpisode && _chapters.isEmpty) ? 0.0 : progress, staticDuration: (_isPodcastEpisode && _chapters.isEmpty) ? widget.player.totalDuration : _effectiveDuration, chapters: _chapters, showBookBar: false, showChapterBar: true, chapterName: (_isPodcastEpisode && _chapters.isEmpty) ? (widget.player.currentEpisodeTitle ?? widget.player.currentTitle ?? _title) : (_episodeId != null && !_isActive ? (_recentEpisode?['title'] as String? ?? _title) : (_chapters.isEmpty ? _title : _chapterName(chapterIdx))), chapterIndex: chapterIdx, totalChapters: totalChapters, itemId: _itemId, compact: compact, libraryId: _resolveLibraryId()),
+                  child: CardDualProgressBar(combined: combinedBar, chapterLeading: chapterStepsOnBar ? chapterStep(false) : null, chapterTrailing: chapterStepsOnBar ? chapterStep(true) : null, grow: alignG, edgeAlign: edgeG, grownInset: grownInset, player: widget.player, accent: accent, isActive: _isActive, staticProgress: (_isPodcastEpisode && _chapters.isEmpty) ? 0.0 : progress, staticDuration: (_isPodcastEpisode && _chapters.isEmpty) ? widget.player.totalDuration : _effectiveDuration, chapters: _chapters, showBookBar: false, showChapterBar: true, chapterName: (_isPodcastEpisode && _chapters.isEmpty) ? (widget.player.currentEpisodeTitle ?? widget.player.currentTitle ?? _title) : (_episodeId != null && !_isActive ? (_recentEpisode?['title'] as String? ?? _title) : (_chapters.isEmpty ? _title : _chapterName(chapterIdx))), chapterIndex: chapterIdx, totalChapters: totalChapters, itemId: _itemId, compact: compact, libraryId: _resolveLibraryId()),
                 );
 
           final controlsRow = Padding(
@@ -2273,7 +2278,7 @@ class AbsorbingCardState extends State<AbsorbingCard>
           }
 
           // The thin book progress strip along the top of the times row.
-          final edgeBar = showBookBar && !desktopPresentation
+          final edgeBar = showBookBar && !desktopPresentation && !combinedBar
               ? CardEdgeProgressBar(
                   player: widget.player,
                   accent: accent,
