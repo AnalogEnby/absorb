@@ -24,10 +24,15 @@ class CardChapterStepButton extends StatelessWidget {
   final IconData? icon;
   final String? label;
 
-  const CardChapterStepButton({super.key, required this.next, required this.onTap, this.icon, this.label});
+  /// The Material Expressive look: one button round, the other squarer on its
+  /// outer side, both morphing to a pill while pressed.
+  final bool expressive;
+
+  const CardChapterStepButton({super.key, required this.next, required this.onTap, this.icon, this.label, this.expressive = false});
 
   @override
   Widget build(BuildContext context) {
+    if (expressive) return _ExpressiveStepButton(next: next, onTap: onTap, icon: icon, label: label);
     final cs = Theme.of(context).colorScheme;
     return LayoutBuilder(builder: (context, constraints) {
       final height = constraints.maxHeight.isFinite ? constraints.maxHeight : 30.0;
@@ -55,6 +60,71 @@ class CardChapterStepButton extends StatelessWidget {
               icon ?? (next ? Icons.skip_next_rounded : Icons.skip_previous_rounded),
               size: height * 0.74,
               color: onTap != null ? cs.onSurfaceVariant : cs.onSurface.withValues(alpha: 0.24),
+            ),
+          ),
+        ),
+      );
+    });
+  }
+}
+
+class _ExpressiveStepButton extends StatefulWidget {
+  final bool next;
+  final VoidCallback? onTap;
+  final IconData? icon;
+  final String? label;
+  const _ExpressiveStepButton({required this.next, required this.onTap, this.icon, this.label});
+  @override
+  State<_ExpressiveStepButton> createState() => _ExpressiveStepButtonState();
+}
+
+class _ExpressiveStepButtonState extends State<_ExpressiveStepButton> {
+  bool _down = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final enabled = widget.onTap != null;
+    return LayoutBuilder(builder: (context, constraints) {
+      final height = constraints.maxHeight.isFinite ? constraints.maxHeight : 40.0;
+      final pill = height / 2;
+      // Previous is the round one, next the squarer one; pressing morphs both
+      // to a pill and squeezes them a little.
+      final radius = _down ? pill : (widget.next ? height * 0.28 : pill);
+      final width = height * (_down ? 1.1 : 0.98);
+      return Semantics(
+        button: true,
+        label: widget.label ??
+            (widget.next
+                ? AppLocalizations.of(context)!.nextChapterTooltip
+                : AppLocalizations.of(context)!.previousChapterTooltip),
+        child: SizedBox(
+          width: height * 1.1,
+          child: Center(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: enabled ? (_) => setState(() => _down = true) : null,
+              onTapUp: enabled ? (_) => setState(() => _down = false) : null,
+              onTapCancel: () => setState(() => _down = false),
+              onTap: widget.onTap,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutBack,
+                width: width,
+                height: height,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: widget.next
+                      ? cs.primaryContainer.withValues(alpha: enabled ? 0.9 : 0.4)
+                      : cs.secondaryContainer.withValues(alpha: enabled ? 0.9 : 0.4),
+                  borderRadius: BorderRadius.circular(radius),
+                ),
+                child: Icon(
+                  widget.icon ?? (widget.next ? Icons.skip_next_rounded : Icons.skip_previous_rounded),
+                  size: height * 0.6,
+                  color: enabled ? (widget.next ? cs.onPrimaryContainer : cs.onSecondaryContainer) : cs.onSurface.withValues(alpha: 0.3),
+                ),
+              ),
             ),
           ),
         ),
