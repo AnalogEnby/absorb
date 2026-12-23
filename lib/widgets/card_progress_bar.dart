@@ -48,7 +48,12 @@ class CardDualProgressBar extends StatefulWidget {
   @override State<CardDualProgressBar> createState() => _CardDualProgressBarState();
 }
 
-class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsBindingObserver {
+class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+  // Moves the combined chapter bar when the playing chapter changes.
+  late final AnimationController _zoom = AnimationController(vsync: this, duration: const Duration(milliseconds: 420), value: 1);
+  int? _shownChapter;
+  int? _fromChapter;
+  bool _zoomPending = false;
   double? _chapterDragValue;
   double? _bookDragValue;
   bool _combinedDragOk = false;
@@ -259,6 +264,7 @@ class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsB
     _posSub?.cancel();
     _smoothTicker?.cancel();
     _tickNotifier.dispose();
+    _zoom.dispose();
     super.dispose();
   }
 
@@ -518,6 +524,18 @@ class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsB
                   count: chapterSource.length,
                   active: resolvedChapterIdx,
                 );
+                if (_shownChapter != resolvedChapterIdx) {
+                  if (_shownChapter != null && !MediaQuery.disableAnimationsOf(context) && !PlayerSettings.einkMode) {
+                    _fromChapter = _shownChapter;
+                    _zoomPending = true;
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (!mounted) return;
+                      _zoomPending = false;
+                      _zoom.forward(from: 0);
+                    });
+                  }
+                  _shownChapter = resolvedChapterIdx;
+                }
                 final canSeek = active && (_scrubberMode.allowsChapterSeeking || _scrubberMode.allowsBookSeeking);
                 double chapterStartOf(int i) =>
                     ((chapterSource[i] as Map<String, dynamic>)['start'] as num?)?.toDouble() ?? 0;
@@ -553,21 +571,31 @@ class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsB
                         _doSeek((chapterStartOf(geo.chapterAt(x)) * 1000).round());
                       }
                     } : null,
-                    child: RepaintBoundary(child: PlayingWave(
-                      enabled: wave,
-                      playing: isPlaying,
-                      builder: (_, strength, phase) => CustomPaint(
-                        size: Size(w, barH),
-                        painter: CombinedChapterBarPainter(
-                          geometry: geo,
-                          progress: p,
-                          accent: widget.accent,
-                          track: cs.onSurface,
-                          isDragging: isDragging,
-                          waveStrength: strength,
-                          wavePhase: phase,
-                        ),
-                      ),
+                    child: RepaintBoundary(child: AnimatedBuilder(
+                      animation: _zoom,
+                      builder: (_, __) {
+                        final moving = _fromChapter != null && (_zoomPending || _zoom.isAnimating);
+                        return PlayingWave(
+                          enabled: wave,
+                          playing: isPlaying,
+                          builder: (_, strength, phase) => CustomPaint(
+                            size: Size(w, barH),
+                            painter: CombinedChapterBarPainter(
+                              geometry: geo,
+                              from: moving
+                                  ? ChapterBarGeometry(width: w, count: chapterSource.length, active: _fromChapter!)
+                                  : null,
+                              t: _zoomPending ? 0 : _zoom.value,
+                              progress: p,
+                              accent: widget.accent,
+                              track: cs.onSurface,
+                              isDragging: isDragging,
+                              waveStrength: strength,
+                              wavePhase: phase,
+                            ),
+                          ),
+                        );
+                      },
                     )),
                   ),
                 );
@@ -660,73 +688,93 @@ class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsB
 
 // ─── COMBINED CHAPTER BAR ────────────────────────────────────
 
-/// Where each part of the combined chapter bar sits: the chapters before the
-/// playing one as small segments on the left, the playing one zoomed in across
-/// most of the width, the chapters after it as small segments on the right.
+/// Where each part of the combined chapter bar sits. Up to [window] chapters
+/// either side of the playing one are small tappable segments; everything
+/// further out is folded into one dim "+N" block at each end. The room for the
+/// playing chapter is the same whatever the number of chapters.
 class ChapterBarGeometry {
+  static const int window = 3;
   final double width;
   final int count;
   final int active;
+  late final double scale;
+  late final double segW;
+  late final double gap;
+  late final double restW;
+  late final double sideGap;
   late final double activeLeft;
   late final double activeWidth;
-  late final double leftWidth;
-  late final double rightWidth;
-  static const double sideGap = 6;
 
   ChapterBarGeometry({required this.width, required this.count, required this.active}) {
-    final before = active;
-    final after = count - active - 1;
-    if (before + after == 0) {
-      activeLeft = 0;
-      activeWidth = width;
-      leftWidth = 0;
-      rightWidth = 0;
-      return;
-    }
-    final share = before > 0 && after > 0 ? 0.64 : 0.8;
-    activeWidth = width * share;
-    final rest = width - activeWidth;
-    leftWidth = rest * before / (before + after);
-    rightWidth = rest - leftWidth;
-    activeLeft = leftWidth;
+    double side(double k) => (22 * k) + (8 * k + 2 * k) * window + 4 * k;
+    // The playing chapter keeps at least 45% of the bar on narrow screens.
+    scale = side(1) * 2 <= width * 0.55 ? 1.0 : (width * 0.55 / (side(1) * 2)).clamp(0.4, 1.0);
+    segW = 8 * scale;
+    gap = 2 * scale;
+    restW = 22 * scale;
+    sideGap = 4 * scale;
+    activeLeft = side(scale);
+    activeWidth = width - 2 * activeLeft;
   }
 
+  double get _stride => segW + gap;
   int get before => active;
   int get after => count - active - 1;
+  int get hiddenBefore => max(0, before - window);
+  int get hiddenAfter => max(0, after - window);
+  double get activeRight => activeLeft + activeWidth;
 
-  double _stride(double region, int n) => n == 0 ? 0 : (region - (sideGap)) / n;
-
-  /// The rect (x range) of chapter [i] other than the active one.
-  (double, double) segment(int i) {
-    if (i < active) {
-      final stride = _stride(leftWidth, before);
-      final gap = stride > 6 ? 2.0 : stride > 3 ? 1.0 : 0.0;
-      return (i * stride, i * stride + stride - gap);
+  /// The x range of chapter [i] while it is a segment, null when it is the
+  /// playing chapter or folded into a rest block.
+  (double, double)? slot(int i) {
+    final d = i - active;
+    if (d == 0 || d.abs() > window) return null;
+    if (d < 0) {
+      final r = activeLeft - sideGap - (-d - 1) * _stride;
+      return (r - segW, r);
     }
-    final stride = _stride(rightWidth, after);
-    final gap = stride > 6 ? 2.0 : stride > 3 ? 1.0 : 0.0;
-    final start = activeLeft + activeWidth + sideGap + (i - active - 1) * stride;
-    return (start, start + stride - gap);
+    final l = activeRight + sideGap + (d - 1) * _stride;
+    return (l, l + segW);
   }
 
-  bool hitsActive(double x) => x >= activeLeft - 12 && x <= activeLeft + activeWidth + 12;
+  /// The x range of the rest block on one side.
+  (double, double) rest(bool left) {
+    if (left) {
+      final r = activeLeft - sideGap - window * _stride;
+      return (r - restW + gap, r);
+    }
+    final l = activeRight + sideGap + window * _stride;
+    return (l, l + restW - gap);
+  }
+
+  bool hitsActive(double x) => x >= activeLeft - 8 && x <= activeRight + 8;
   double fractionAt(double x) => ((x - activeLeft) / activeWidth).clamp(0.0, 1.0);
 
-  /// The chapter whose segment is nearest to [x].
+  /// The chapter a tap at [x] outside the playing one lands on.
   int chapterAt(double x) {
     if (x < activeLeft) {
-      final stride = _stride(leftWidth, before);
-      if (stride <= 0) return active;
-      return (x / stride).floor().clamp(0, before - 1);
+      final (_, rr) = rest(true);
+      if (hiddenBefore > 0 && x <= rr + gap / 2) {
+        // The block takes you to the nearest chapter it has folded away.
+        return (active - window - 1).clamp(0, count - 1);
+      }
+      final d = ((activeLeft - sideGap - x) / _stride).floor() + 1;
+      return (active - d.clamp(1, window)).clamp(0, count - 1);
     }
-    final stride = _stride(rightWidth, after);
-    if (stride <= 0) return active;
-    return (active + 1 + ((x - activeLeft - activeWidth - sideGap) / stride).floor()).clamp(active + 1, count - 1);
+    final (rl, _) = rest(false);
+    if (hiddenAfter > 0 && x >= rl - gap / 2) {
+      return (active + window + 1).clamp(0, count - 1);
+    }
+    final d = ((x - activeRight - sideGap) / _stride).floor() + 1;
+    return (active + d.clamp(1, window)).clamp(0, count - 1);
   }
 }
 
 class CombinedChapterBarPainter extends CustomPainter {
   final ChapterBarGeometry geometry;
+  /// The layout the bar is moving away from, and how far along it is (0..1).
+  final ChapterBarGeometry? from;
+  final double t;
   final double progress;
   final Color accent;
   final Color track;
@@ -736,6 +784,8 @@ class CombinedChapterBarPainter extends CustomPainter {
 
   CombinedChapterBarPainter({
     required this.geometry,
+    this.from,
+    this.t = 1,
     required this.progress,
     required this.accent,
     required this.track,
@@ -744,36 +794,102 @@ class CombinedChapterBarPainter extends CustomPainter {
     required this.wavePhase,
   });
 
+  static double _lerp(double a, double b, double t) => a + (b - a) * t;
+
+  void _rest(Canvas canvas, double h, bool left, ChapterBarGeometry g, double alpha) {
+    final n = left ? g.hiddenBefore : g.hiddenAfter;
+    if (n <= 0 || alpha <= 0) return;
+    final cy = h / 2;
+    final segH = h * 0.42;
+    final (l, r) = g.rest(left);
+    final base = left ? 0.85 : 0.22;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(Rect.fromLTRB(l, cy - segH / 2, r, cy + segH / 2), Radius.circular(segH / 2)),
+      Paint()..color = accent.withValues(alpha: base * alpha * 0.6),
+    );
+    final tp = TextPainter(
+      text: TextSpan(
+        text: '+$n',
+        style: TextStyle(
+          fontSize: max(8.0, 10 * g.scale),
+          fontWeight: FontWeight.w700,
+          color: track.withValues(alpha: 0.75 * alpha),
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout(maxWidth: r - l);
+    tp.paint(canvas, Offset((l + r) / 2 - tp.width / 2, cy - tp.height / 2));
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     final h = size.height;
     final cy = h / 2;
     final g = geometry;
+    final f = from;
+    final e = f == null ? 1.0 : Curves.easeInOutCubic.transform(t.clamp(0.0, 1.0));
     final segH = h * 0.42;
     final segRadius = Radius.circular(segH / 2);
-    final past = Paint()..color = accent.withValues(alpha: 0.85);
-    final future = Paint()..color = accent.withValues(alpha: 0.22);
+
     for (int i = 0; i < g.count; i++) {
-      if (i == g.active) continue;
-      final (l, r) = g.segment(i);
-      if (r - l < 0.5) continue;
+      final cur = g.slot(i);
+      (double, double)? prev;
+      if (f != null) {
+        prev = i == f.active ? (f.activeLeft, f.activeRight) : f.slot(i);
+      }
+      double l, r, alpha = 1;
+      if (i == g.active) {
+        // The chapter that has just become the playing one grows out of its
+        // segment while the playing bar fades in over it.
+        if (prev == null || e >= 1) continue;
+        l = _lerp(prev.$1, g.activeLeft, e);
+        r = _lerp(prev.$2, g.activeRight, e);
+        alpha = 1 - e;
+      } else if (cur != null && prev != null) {
+        l = _lerp(prev.$1, cur.$1, e);
+        r = _lerp(prev.$2, cur.$2, e);
+      } else if (cur != null) {
+        // Coming out of the rest block.
+        final (rl, rr) = g.rest(i < g.active);
+        final mid = (rl + rr) / 2;
+        l = _lerp(f == null ? cur.$1 : mid, cur.$1, e);
+        r = _lerp(f == null ? cur.$2 : mid, cur.$2, e);
+        alpha = f == null ? 1 : e;
+      } else if (prev != null && f != null) {
+        // Folding into the rest block.
+        final (rl, rr) = g.rest(i < g.active);
+        final mid = (rl + rr) / 2;
+        l = _lerp(prev.$1, mid, e);
+        r = _lerp(prev.$2, mid, e);
+        alpha = 1 - e;
+      } else {
+        continue;
+      }
+      if (r - l < 0.3 || alpha <= 0) continue;
+      final base = i < g.active ? 0.85 : 0.22;
       canvas.drawRRect(
         RRect.fromRectAndRadius(Rect.fromLTRB(l, cy - segH / 2, r, cy + segH / 2), segRadius),
-        i < g.active ? past : future,
+        Paint()..color = accent.withValues(alpha: base * alpha),
       );
     }
+    _rest(canvas, h, true, g, 1);
+    _rest(canvas, h, false, g, 1);
 
     // The playing chapter: a wavy line for what has played, a straight one for
     // what is left, and a handle between them.
+    final activeAlpha = f == null ? 1.0 : e;
+    if (activeAlpha <= 0) return;
+    canvas.saveLayer(null, Paint()..color = Color.fromARGB((activeAlpha * 255).round(), 255, 255, 255));
     const pad = 4.0;
     final left = g.activeLeft + pad;
-    final right = g.activeLeft + g.activeWidth - pad;
+    final right = g.activeRight - pad;
     final w = right - left;
     final p = progress.clamp(0.0, 1.0);
     const handleGap = 7.0;
     final handleW = isDragging ? 3.0 : 5.0;
     final x = left + p * w;
-    final stroke = 6.0;
+    const stroke = 6.0;
 
     final restStart = x + handleGap;
     if (right - restStart > 1) {
@@ -816,6 +932,7 @@ class CombinedChapterBarPainter extends CustomPainter {
       ),
       Paint()..color = accent,
     );
+    canvas.restore();
   }
 
   @override
