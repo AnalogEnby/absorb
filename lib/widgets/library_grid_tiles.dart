@@ -17,9 +17,10 @@ import '../services/ebook_cache.dart';
 import 'absorbing_shared.dart';
 import 'book_detail_sheet.dart';
 import 'book_details_card.dart';
-import 'books_sheet_shared.dart' show coverGridTextScale, coverGridDecodeWidth;
+import 'books_sheet_shared.dart' show coverGridTextScale, coverGridDecodeWidth, coverTileDecodeWidth;
 import 'episode_list_sheet.dart';
 import 'hover_cover_actions.dart';
+import '../services/companion_series.dart';
 import 'library_list_row.dart';
 import '../utils/duration_format.dart';
 import '../services/upcoming_releases_service.dart';
@@ -175,13 +176,23 @@ class _GridBookTileState extends State<GridBookTile> {
           (text: metadata['seriesName'] as String? ?? '', flex: 3, from: 620),
           (text: metadata['narratorName'] as String? ?? '', flex: 3, from: 860),
         ],
-        trailing: lib.isPodcastLibrary
-            ? (unfinishedCount > 0 ? l.episodeListEpisodeCount(unfinishedCount) : '')
-            : (((media['duration'] as num?)?.toDouble() ?? 0) > 0
-                ? formatHm((media['duration'] as num).toDouble())
-                : ''),
+        // The marks a cover tile wears, downloaded last since it is the one
+        // that turns up while the row is on screen.
+        marks: [
+          if (isExplicit) (icon: Icons.explicit_rounded, label: l.explicitContent),
+          if (hasEbook) (icon: Icons.menu_book_rounded, label: l.hasEbook),
+          if (readAlong) (icon: Icons.headphones_rounded, label: l.readAlong),
+          if (isSubscribed) (icon: Icons.notifications_rounded, label: l.episodeListSubscribedChip),
+          if (isDownloaded) (icon: Icons.download_rounded, label: l.saved),
+        ],
+        trailing: !lib.isPodcastLibrary && ((media['duration'] as num?)?.toDouble() ?? 0) > 0
+            ? formatHm((media['duration'] as num).toDouble())
+            : '',
+        unplayed: unfinishedCount,
+        unplayedLabel: l.episodeListUnfinishedCount(unfinishedCount),
         progress: progress,
         finished: isFinished,
+        skimmed: isSkimmed,
         selectionMode: widget.selectionMode,
         selected: widget.selected,
       ) : Column(
@@ -398,10 +409,7 @@ class _GridBookTileState extends State<GridBookTile> {
     // sizes tiles by a zoomable extent, not the phone column count, so the
     // phone estimate came out small and the cover was stretched to fit.
     return LayoutBuilder(builder: (context, constraints) {
-    final tileWidth = constraints.maxWidth;
-    final decodeWidth = tileWidth.isFinite && tileWidth > 0
-        ? (tileWidth * MediaQuery.devicePixelRatioOf(context)).round()
-        : coverGridDecodeWidth(context);
+    final decodeWidth = coverTileDecodeWidth(context, constraints.maxWidth);
     if (!isSquare) {
       if (isLocalFilePath(coverUrl)) {
         return Image.file(File(coverUrl), fit: BoxFit.cover,
@@ -500,7 +508,11 @@ class _StackedCovers extends StatelessWidget {
 
     return AspectRatio(
       aspectRatio: coverAspectRatio,
-      child: CoverOrigin.pile(pile: count, decodeWidth: coverGridDecodeWidth(context), child: RepaintBoundary(
+      // Decode at the width the grid gave the tile, which on desktop is wider
+      // than the phone estimate.
+      child: LayoutBuilder(builder: (context, box) {
+      final decodeWidth = coverTileDecodeWidth(context, box.maxWidth);
+      return CoverOrigin.pile(pile: count, decodeWidth: decodeWidth, child: RepaintBoundary(
         child: Stack(
         children: [
           // Back covers (furthest back first so front paints on top). Drop
@@ -514,7 +526,7 @@ class _StackedCovers extends StatelessWidget {
               bottom: i * inset,
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(10),
-                child: _coverImage(context, coverUrls[i]),
+                child: _coverImage(coverUrls[i], decodeWidth),
               ),
             ),
           // Front cover (bottom-left)
@@ -541,7 +553,7 @@ class _StackedCovers extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    _coverImage(context, coverUrls.isNotEmpty ? coverUrls[0] : null),
+                    _coverImage(coverUrls.isNotEmpty ? coverUrls[0] : null, decodeWidth),
                     // Series progress bar
                     if (seriesProgress > 0 && booksFinished < numBooks)
                       Positioned(
@@ -592,13 +604,13 @@ class _StackedCovers extends StatelessWidget {
           ),
         ],
       ),
-      )),
+      ));
+      }),
     );
   }
 
-  Widget _coverImage(BuildContext context, String? url) {
+  Widget _coverImage(String? url, int decodeWidth) {
     if (url == null) return _placeholder();
-    final decodeWidth = coverGridDecodeWidth(context);
     // Series stacked covers are always cropped to fit - no blur padding needed
     if (isLocalFilePath(url)) {
       return Image.file(File(url), fit: BoxFit.cover,
@@ -661,7 +673,7 @@ class GridSeriesTile extends StatelessWidget {
         [item['id'] as String? ?? ''];
     final rawNumBooks = collapsedSeries['numBooks'] as int? ?? 0;
     final numBooks = rawNumBooks > 0 ? rawNumBooks : itemIds.length;
-    final coverUrls = itemIds.take(4).map((id) => lib.getCoverUrl(id)).toList();
+    final coverUrls = seriesPileOrder(lib, itemIds).map((id) => lib.getCoverUrl(id, width: AppPlatform.lacksPhonePlugins ? 800 : 400)).toList();
 
     // Calculate series progress
     double totalProgress = 0;
@@ -799,8 +811,7 @@ class GridSeriesTileDirect extends StatelessWidget {
       author = metadata['authorName'] as String? ?? '';
     }
 
-    // Gather up to 4 cover URLs
-    final coverUrls = itemIds.take(4).map((id) => lib.getCoverUrl(id)).toList();
+    final coverUrls = seriesPileOrder(lib, itemIds).map((id) => lib.getCoverUrl(id, width: AppPlatform.lacksPhonePlugins ? 800 : 400)).toList();
 
     // Calculate series progress
     double totalProgress = 0;
@@ -914,7 +925,7 @@ class GridListTile extends StatelessWidget {
     final l = AppLocalizations.of(context)!;
     final lib = context.watch<LibraryProvider>();
 
-    final coverUrls = bookIds.take(4).map((id) => lib.getCoverUrl(id)).toList();
+    final coverUrls = bookIds.take(4).map((id) => lib.getCoverUrl(id, width: AppPlatform.lacksPhonePlugins ? 800 : 400)).toList();
 
     double totalProgress = 0;
     int finished = 0;
@@ -935,6 +946,13 @@ class GridListTile extends StatelessWidget {
       child: row ? LibraryListRow(
         cover: _rowCover(context, coverUrls.firstOrNull, coverAspectRatio, name),
         title: name,
+        marks: [
+          isPlaylist
+              ? (icon: Icons.playlist_play_rounded, label: l.playlistDetailDefaultName)
+              : isSmartScope
+                  ? (icon: Icons.filter_alt_rounded, label: l.workspaceSmartScope)
+                  : (icon: Icons.collections_bookmark_rounded, label: l.collectionDetailDefaultName),
+        ],
         trailing: isPlaylist
             ? l.playlistDetailItemCount(count)
             : isSmartScope
@@ -1137,13 +1155,15 @@ class GridAuthorTile extends StatelessWidget {
                   clipBehavior: Clip.antiAlias,
                   child: imageUrl != null
                       ? ClipOval(
-                          child: CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, 
-                            imageUrl: imageUrl,
-                            fit: BoxFit.cover,
-                            httpHeaders: headers,
-                            memCacheWidth: coverGridDecodeWidth(context),
-                            placeholder: (_, __) => _placeholder(cs),
-                            errorWidget: (_, __, ___) => _placeholder(cs),
+                          child: LayoutBuilder(
+                            builder: (context, box) => CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, 
+                              imageUrl: imageUrl!,
+                              fit: BoxFit.cover,
+                              httpHeaders: headers,
+                              memCacheWidth: coverTileDecodeWidth(context, box.maxWidth),
+                              placeholder: (_, __) => _placeholder(cs),
+                              errorWidget: (_, __, ___) => _placeholder(cs),
+                            ),
                           ),
                         )
                       : ClipOval(child: _placeholder(cs)),
@@ -1243,8 +1263,13 @@ class GridAuthorTile extends StatelessWidget {
 /// in) the Scan Series feature.
 Future<void> showSeriesScanMenu(
     BuildContext context, String seriesId, String seriesName) async {
-  final excluded = await UpcomingReleasesService.isNeverScan(seriesId);
-  if (!context.mounted) return;
+  final libraryId = context.read<LibraryProvider>().selectedLibraryId;
+  // When the server scans, leaving a series out is an admin's choice for
+  // everyone, so nobody else is offered it.
+  final server = await CompanionSeries.session(context.read<AuthProvider>());
+  final choice = await UpcomingReleasesService.neverScanFor(server, libraryId, seriesId);
+  if (!context.mounted || !choice.canChange) return;
+  final excluded = choice.excluded;
   final l = AppLocalizations.of(context)!;
   final cs = Theme.of(context).colorScheme;
   showAppSheet(
@@ -1272,7 +1297,7 @@ Future<void> showSeriesScanMenu(
           dense: true, visualDensity: VisualDensity.compact,
           onTap: () {
             Navigator.pop(ctx);
-            UpcomingReleasesService.setNeverScan(seriesId, !excluded);
+            UpcomingReleasesService.setNeverScanFor(server, libraryId, seriesId, !excluded);
           },
         ),
         const SizedBox(height: 8),

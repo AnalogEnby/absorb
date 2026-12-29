@@ -24,6 +24,7 @@ import android.os.StatFs
 
 import android.util.Log
 import android.view.KeyEvent
+import android.view.RoundedCorner
 import android.view.Surface
 import android.view.WindowManager
 import com.ryanheise.audioservice.AudioService
@@ -106,11 +107,26 @@ class MainActivity : AudioServiceActivity() {
         else -> null
     }
 
+    // The screen's corner radius in pixels, or 0 when the window doesn't
+    // reach all four corners.
+    private fun screenCorner(): Double {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return 0.0
+        val insets = window?.decorView?.rootWindowInsets ?: windowManager.currentWindowMetrics.windowInsets
+        val corners = listOf(
+            RoundedCorner.POSITION_TOP_LEFT,
+            RoundedCorner.POSITION_TOP_RIGHT,
+            RoundedCorner.POSITION_BOTTOM_LEFT,
+            RoundedCorner.POSITION_BOTTOM_RIGHT,
+        ).map { insets.getRoundedCorner(it)?.radius ?: return 0.0 }
+        return corners.minOrNull()?.toDouble() ?: 0.0
+    }
+
     private fun watchTurns(flutterEngine: FlutterEngine) {
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.barnabas.absorb/turn")
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "chargerSide" -> result.success(chargerSide())
+                "screenCorner" -> result.success(screenCorner())
                 else -> result.notImplemented()
             }
         }
@@ -164,10 +180,73 @@ class MainActivity : AudioServiceActivity() {
         pipChannel?.invokeMethod("pipChanged", isInPictureInPictureMode)
     }
 
+    // Some TVs only start their keyboard service for a view that says it is a
+    // text editor, which the Flutter view never does. Without the service a
+    // phone used as the remote is never told there is a text box. This view
+    // takes the focus while our own keyboard is up, says it is one, and hands
+    // everything else through to the Flutter view.
+    private class TextBoxStandIn(context: Context, private val flutter: android.view.View) :
+        android.view.View(context) {
+        init {
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
+
+        override fun onCheckIsTextEditor() = true
+
+        override fun onCreateInputConnection(outAttrs: android.view.inputmethod.EditorInfo) =
+            flutter.onCreateInputConnection(outAttrs)
+
+        override fun checkInputConnectionProxy(view: android.view.View?) = view === flutter
+
+        override fun dispatchKeyEvent(event: android.view.KeyEvent) =
+            flutter.dispatchKeyEvent(event) || event.keyCode in arrows
+
+        override fun focusSearch(direction: Int): android.view.View = this
+
+        private companion object {
+            val arrows = setOf(
+                android.view.KeyEvent.KEYCODE_DPAD_UP, android.view.KeyEvent.KEYCODE_DPAD_DOWN,
+                android.view.KeyEvent.KEYCODE_DPAD_LEFT, android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
+        }
+    }
+
+    private var textBoxStandIn: TextBoxStandIn? = null
+
+    private fun holdTextBox(hold: Boolean) {
+        val flutter = findViewById<android.view.View>(FLUTTER_VIEW_ID) ?: return
+        val had = textBoxStandIn
+        if (hold) {
+            if (had != null) {
+                had.requestFocus()
+                return
+            }
+            val view = TextBoxStandIn(this, flutter)
+            textBoxStandIn = view
+            addContentView(view, android.view.ViewGroup.LayoutParams(1, 1))
+            view.requestFocus()
+        } else if (had != null) {
+            textBoxStandIn = null
+            flutter.requestFocus()
+            (had.parent as? android.view.ViewGroup)?.removeView(had)
+        }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
         watchTurns(flutterEngine)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.barnabas.absorb/tv_keyboard")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "holdTextBox" -> {
+                        holdTextBox(call.arguments == true)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
 
         pipChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.barnabas.absorb/tv_pip").also {
             it.setMethodCallHandler { call, result ->

@@ -4,7 +4,6 @@ import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 import 'expressive.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:cached_network_image_platform_interface/cached_network_image_platform_interface.dart'
     show ImageRenderMethodForWeb;
@@ -32,9 +31,12 @@ import 'episode_list_sheet.dart';
 import 'stackable_sheet.dart';
 import 'book_details_card.dart';
 import 'tonal_book_theme.dart';
+import '../services/companion_series.dart';
+import '../services/companion_service.dart';
 import '../services/upcoming_releases_service.dart';
 import 'audible_series_sheet.dart';
 import 'action_pill.dart';
+import 'main_action_button.dart';
 import '../utils/phone_sideways.dart';
 import 'adaptive_modal.dart';
 import 'books_sheet_shared.dart';
@@ -43,9 +45,21 @@ import '../utils/duration_format.dart';
 import '../utils/app_platform.dart';
 import '../utils/series_number_match.dart';
 import '../utils/local_path.dart';
+import '../utils/haptics.dart';
+import 'reduce_motion.dart';
 
 /// Show a bottom sheet with all books in a series, sorted by sequence.
 /// Can be called from any screen.
+/// A series pile's books, front first: the one to carry on with, then the
+/// ones after it, then the ones before. The series card's covers fan out from
+/// that same book, so they settle back into the pile where they started.
+List<String> seriesPileOrder(LibraryProvider lib, List<String> ids, {int count = 4}) {
+  final next = ids.indexWhere(
+      (id) => id.isNotEmpty && lib.getProgressData(id)?['isFinished'] != true && lib.getProgress(id) < 1.0);
+  if (next <= 0) return ids.take(count).toList();
+  return [...ids.sublist(next), ...ids.sublist(0, next).reversed].take(count).toList();
+}
+
 void showSeriesBooksSheet(BuildContext context, {
   required String seriesName,
   String? seriesId,
@@ -143,7 +157,7 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
   int _jumpTargetIndex = -1;
 
   void _maybeDeriveScheme(String url) {
-    if (url.isEmpty || _coverSchemeUrl == url || PlayerSettings.einkMode) return;
+    if (url.isEmpty || _coverSchemeUrl == url || PlayerSettings.einkMode || pickedColorEverywhere()) return;
     _coverSchemeUrl = url;
     final brightness = Theme.of(context).brightness;
     final ImageProvider provider = isLocalFilePath(url)
@@ -158,8 +172,11 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
       }
       return;
     }
-    CoverAccents.seed(url, provider).then((seed) {
+    CoverAccents.seed(url, provider).then((seed) async {
       if (seed == null || !mounted) return;
+      // Recoloring everything while the card grows would hold it up.
+      await cardSettled(context);
+      if (!mounted) return;
       TonalBookTheme.setCover(context, seed);
       setState(() => _coverScheme = schemeFromCover(seed, brightness));
     }).catchError((e) {
@@ -167,6 +184,9 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
     });
   }
   bool _scanExcluded = false;
+  // When the server scans, leaving a series out is an admin's choice.
+  bool _scanCanChange = false;
+  CompanionSession? _scanServer;
   bool _collapseSeries = false;
   final Set<String> _expandedSubSeries = {};
 
@@ -212,11 +232,7 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
     _fetchFromApi();
     _loadAutoDownloadState();
     final sid = widget.seriesId;
-    if (sid != null && sid.isNotEmpty) {
-      UpcomingReleasesService.isNeverScan(sid).then((v) {
-        if (mounted && v != _scanExcluded) setState(() => _scanExcluded = v);
-      });
-    }
+    if (sid != null && sid.isNotEmpty) _loadScanChoice(sid);
     PlayerSettings.getSheetGridView().then((v) {
       if (mounted && v != _gridView) setState(() => _gridView = v);
     });
@@ -350,8 +366,8 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
   Future<void> _jumpToUpNext() async {
     final id = _jumpTargetId;
     if (id == null) return;
-    HapticFeedback.selectionClick();
-    final instant = PlayerSettings.einkMode;
+    Haptics.selection();
+    final instant = PlayerSettings.einkMode || MediaQuery.disableAnimationsOf(context);
 
     // Grouped list: the book is inside a folded sub-series until it is opened.
     if (_collapseSeries && !_gridView) {
@@ -386,7 +402,7 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
     await Scrollable.ensureVisible(
       target,
       alignment: 0.05,
-      duration: instant ? Duration.zero : const Duration(milliseconds: 300),
+      duration: instant ? Duration.zero : paced(const Duration(milliseconds: 300)),
       curve: Curves.easeOutCubic,
     );
   }
@@ -1044,30 +1060,29 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
     final nextAt = nextId == null ? 0 : ids.indexOf(nextId);
     final start = (nextAt - 2).clamp(0, n - count);
     final covers = ids.sublist(start, start + count);
-    // Portrait tiles when the library shows rectangle covers, and bigger ones
-    // on the workspace's wide card.
-    final big = ModalSurface.isDesktopOf(context)
-        ? 1.5
-        : PhoneSideways.of(context)
-            ? 1.25
-            : 1.0;
-    final wanted = (_rectCovers ? 58.0 : 76.0) * big;
-    final w = room == null ? wanted : math.min(wanted, room / (1 + 0.68 * (count - 1)));
-    final h = w * (_rectCovers ? 86 / 58 : 1);
-    final step = w * 0.68;
+    // As big as the width allows, but never more than a fifth of the
+    // screen's height, so a small or zoomed screen still has room for the
+    // books under it. Portrait tiles when the library shows rectangle covers.
+    const overlap = 0.55;
+    final screen = MediaQuery.sizeOf(context);
+    final across = room ?? (BookDetailsCardScope.maybeOf(context)?.width ?? screen.width) - 48;
+    final tall = _rectCovers ? 86 / 58 : 1.0;
+    final most = math.min(ModalSurface.isDesktopOf(context) ? 150.0 : 160.0, screen.height * 0.2) / tall;
+    final w = math.max(math.min(across / (1 + overlap * (count - 1)), most), 48.0);
+    final h = w * tall;
+    final step = w * overlap;
+    final corner = (w * 0.12).clamp(10.0, 16.0);
     final width = w + step * (covers.length - 1);
     // Paint order is list order. The covers fan out from the next book:
     // the ones to its left stack towards it, the ones to its right stack
     // back towards it, and it goes last so it sits on top of both sides.
-    final nextIdx = nextId == null ? -1 : covers.indexOf(nextId);
-    final order = <String>[];
-    if (nextIdx < 0) {
-      order.addAll(covers);
-    } else {
-      order.addAll(covers.sublist(0, nextIdx));
-      order.addAll(covers.sublist(nextIdx + 1).reversed);
-      order.add(covers[nextIdx]);
-    }
+    // A finished series fans out from book 1, the front of its pile.
+    final nextIdx = math.max(0, nextId == null ? 0 : covers.indexOf(nextId));
+    final order = [
+      ...covers.sublist(0, nextIdx),
+      ...covers.sublist(nextIdx + 1).reversed,
+      covers[nextIdx],
+    ];
     // The ring is the tile's own background showing around the clipped
     // cover, so it stays clean at the corners. Covers in the pile on the
     // library's tile have none, so it comes and goes on the way.
@@ -1077,7 +1092,7 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
           animation: flyIn ? route!.animation! : kAlwaysCompleteAnimation,
           child: ColoredBox(
             color: Theme.of(context).colorScheme.surfaceContainerHighest,
-            child: SizedBox.expand(child: _coverImage(lib, id)),
+            child: SizedBox.expand(child: _coverImage(lib, id, w)),
           ),
           builder: (context, image) {
             final out = flyIn ? ((route!.shown - 0.06) * 4).clamp(0.0, 1.0) : 1.0;
@@ -1088,10 +1103,10 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
               padding: EdgeInsets.all(ring),
               decoration: BoxDecoration(
                 color: id == nextId ? accent : Colors.black.withValues(alpha: 0.25),
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BorderRadius.circular(corner),
                 boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.35 * out), blurRadius: 8, offset: const Offset(0, 3))],
               ),
-              child: ClipRRect(borderRadius: BorderRadius.circular(10 - ring), child: image),
+              child: ClipRRect(borderRadius: BorderRadius.circular(corner - ring), child: image),
             );
           },
         );
@@ -1134,22 +1149,30 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
     return url;
   }
 
-  Widget _coverImage(LibraryProvider lib, String bookId) {
+  Widget _coverImage(LibraryProvider lib, String bookId, double shownWidth) {
     final url = _stripUrl(lib, bookId);
     if (url == null || url.isEmpty) return const ColoredBox(color: Colors.black26);
     // Decoded as the tile this opened from does, so the ones on it are there
     // from the first frame.
     final tile = BookDetailsCardScope.maybeOf(context)?.route.origin?.widget;
     final decodeWidth = (tile?.pile ?? 0) > 0 ? tile!.decodeWidth : coverGridDecodeWidth(context);
-    if (isLocalFilePath(url)) return Image.file(File(url), fit: BoxFit.cover, cacheWidth: decodeWidth);
-    return CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, 
-      imageUrl: url,
-      httpHeaders: lib.mediaHeaders,
-      memCacheWidth: decodeWidth,
-      fadeInDuration: const Duration(milliseconds: 180),
-      fit: BoxFit.cover,
-      errorWidget: (_, __, ___) => const ColoredBox(color: Colors.black26),
-    );
+    Widget image(int? width) {
+      if (isLocalFilePath(url)) return Image.file(File(url), fit: BoxFit.cover, cacheWidth: width);
+      return CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, 
+        imageUrl: url,
+        httpHeaders: lib.mediaHeaders,
+        memCacheWidth: width,
+        fadeInDuration: const Duration(milliseconds: 180),
+        fit: BoxFit.cover,
+        errorWidget: (_, __, ___) => const ColoredBox(color: Colors.black26),
+      );
+    }
+
+    // A small tile's picture is too coarse for the size shown here, so the
+    // sharp one comes in over it.
+    final sharpWidth = coverTileDecodeWidth(context, shownWidth);
+    if (decodeWidth == null || decodeWidth >= sharpWidth) return image(decodeWidth);
+    return Stack(fit: StackFit.expand, children: [image(decodeWidth), image(sharpWidth)]);
   }
 
   Widget _stat(String value, String label, ColorScheme cs, TextTheme tt) => Expanded(
@@ -1171,55 +1194,26 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
     final meta = media['metadata'] as Map<String, dynamic>? ?? {};
     final title = meta['title'] as String? ?? '';
     final seq = _getSequenceString(book) ?? '';
-    return SizedBox(
-      height: 44,
-      width: double.infinity,
-      child: Material(
-        color: accent,
-        borderRadius: BorderRadius.circular(14),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
+    final id = book['id'] as String? ?? '';
+    final player = AudioPlayerService();
+    return ListenableBuilder(
+      listenable: player,
+      builder: (context, _) {
+        final playing = id.isNotEmpty && player.currentItemId == id && player.isPlaying;
+        final lead = playing ? Wording.of(context).absorbing : l.seriesUpNext;
+        return MainActionButton(
+          icon: _starting || playing
+              ? AbsorbingWave(color: onAccent)
+              : Icon(Icons.waves_rounded, size: 24, color: onAccent),
+          label: '$lead${seq.isNotEmpty ? '  #$seq' : ''}  ·  $title',
+          color: accent,
+          onColor: onAccent,
+          progress: progress > 0 ? progress : null,
+          percentLabel: '$percent%',
+          fromStart: true,
           onTap: _starting ? null : () => _playBook(book),
-          child: Stack(children: [
-            if (progress > 0)
-              Positioned.fill(
-                child: FractionallySizedBox(
-                  alignment: Alignment.centerLeft,
-                  widthFactor: progress.clamp(0.0, 1.0),
-                  child: Container(color: onAccent.withValues(alpha: 0.22)),
-                ),
-              ),
-            Positioned.fill(
-              child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              child: Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
-                SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: _starting
-                      ? AbsorbingWave(color: onAccent)
-                      : Icon(Icons.play_arrow_rounded, size: 22, color: onAccent),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '${l.seriesUpNext}${seq.isNotEmpty ? '  #$seq' : ''}  ·  $title',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w600, color: onAccent),
-                  ),
-                ),
-                if (progress > 0) ...[
-                  const SizedBox(width: 8),
-                  Text('$percent%',
-                      style: tt.labelMedium?.copyWith(fontWeight: FontWeight.w700, color: onAccent.withValues(alpha: 0.85))),
-                ],
-              ]),
-              ),
-            ),
-          ]),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -1231,7 +1225,7 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
   Future<void> _playBook(Map<String, dynamic> book) async {
     final id = book['id'] as String? ?? '';
     if (id.isEmpty) return;
-    HapticFeedback.selectionClick();
+    Haptics.selection();
     final api = context.read<AuthProvider>().apiService;
     if (api == null) return;
     final lib = context.read<LibraryProvider>();
@@ -1280,53 +1274,26 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
     lib.refreshLocalProgress();
   }
 
-  /// The series actions as a row of pills under the header, in place of
-  /// the old three-dot menu. Rolling download shows its state.
-  Widget _pillRow(ColorScheme cs, Color accent) {
-    if (_isMarkingAll || _isDownloadingAll) {
-      return SizedBox(
-        height: 34,
-        child: Center(child: SizedBox(width: 18, height: 18,
-            child: AdaptiveSpinner(strokeWidth: 2, color: accent))),
-      );
-    }
-    final items = _actionPills(context);
-    // Wrapped, not scrolled: every action stays in reach with nothing cut
-    // off at the edge.
-    return Wrap(
-      alignment: WrapAlignment.center,
-      spacing: 8,
-      runSpacing: 8,
-      children: [
-        for (final p in items)
-          () {
-            final active = p.tint != null;
-            final color = active ? accent : cs.onSurfaceVariant;
-            return Material(
-              color: active ? accent.withValues(alpha: 0.14) : cs.onSurface.withValues(alpha: 0.06),
-              borderRadius: BorderRadius.circular(12),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                onTap: p.enabled ? p.onTap : null,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                  child: Row(mainAxisSize: MainAxisSize.min, children: [
-                    Icon(p.icon, size: 16, color: color),
-                    const SizedBox(width: 6),
-                    Text(p.label, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: color)),
-                  ]),
-                ),
-              ),
-            );
-          }(),
-      ],
-    );
+  /// The series actions under the header, all in reach without a menu. They
+  /// keep their place, dimmed, while the whole series is being worked on.
+  Widget _actionTiles(Color accent) {
+    final busy = _isMarkingAll || _isDownloadingAll;
+    return Stack(alignment: Alignment.center, children: [
+      IgnorePointer(
+        ignoring: busy,
+        child: AnimatedOpacity(
+          opacity: busy ? 0.3 : 1,
+          duration: const Duration(milliseconds: 180),
+          child: ActionTileRows(items: _actionPills(context, accent)),
+        ),
+      ),
+      if (busy) SizedBox(width: 18, height: 18, child: AdaptiveSpinner(strokeWidth: 2, color: accent)),
+    ]);
   }
 
   /// The series actions. [tint] set on a pill means it is switched on.
-  List<ActionPillData> _actionPills(BuildContext ctx) {
+  List<ActionPillData> _actionPills(BuildContext ctx, Color accent) {
     final l = AppLocalizations.of(context)!;
-    final cs = Theme.of(context).colorScheme;
     final allDone = _allFinished;
     final dl = DownloadService();
     var downloaded = 0;
@@ -1341,13 +1308,15 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
                 if (_jumpTargetIndex >= 3)
                   ActionPillData(
                     icon: Icons.keyboard_double_arrow_down_rounded,
+                    id: 'upnext',
                     label: l.seriesJumpToUpNext,
                     onTap: _jumpToUpNext),
                 if (!AppPlatform.lacksDownloads && hasSeriesId)
                   ActionPillData(
                     icon: _autoDownloadEnabled ? Icons.downloading_rounded : Icons.download_outlined,
+                    id: 'autodl',
                     label: _autoDownloadEnabled ? l.turnAutoDownloadOff : l.turnAutoDownloadOn,
-                    tint: _autoDownloadEnabled ? cs.primary : null,
+                    tint: _autoDownloadEnabled ? accent : null,
                     onTap: () async {
                       final lib = context.read<LibraryProvider>();
                       await lib.toggleRollingDownload(widget.seriesId!,
@@ -1357,11 +1326,16 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
                 if (!allDownloaded)
                   ActionPillData(
                     icon: Icons.download_rounded,
+                    id: 'download',
                     label: downloaded > 0 ? l.downloadRemainingCount((_totalBooks > 0 ? _totalBooks : _books.length) - downloaded) : l.downloadAll,
                     onTap: _downloadAll),
                 ActionPillData(
-                  icon: allDone ? Icons.remove_done_rounded : Icons.done_all_rounded,
-                  label: allDone ? l.markAllNotFinished : l.markAllFinished,
+                  icon: allDone ? Icons.check_circle_rounded : Icons.done_all_rounded,
+                  tint: allDone
+                      ? (Theme.of(context).brightness == Brightness.dark ? Colors.greenAccent : Colors.green.shade700)
+                      : null,
+                  id: 'finish',
+                  label: allDone ? Wording.of(context).fullyAbsorbed : Wording.of(context).fullyAbsorbAll,
                   onTap: () async {
                     if (allDone) {
                       final confirmed = await showDialog<bool>(
@@ -1391,18 +1365,31 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
                       if (confirmed == true) _markAllFinished();
                     }
                   }),
-                if (!AppPlatform.lacksPhonePlugins && hasSeriesId)
+                if (hasSeriesId && _scanCanChange && (_scanServer != null || !AppPlatform.lacksPhonePlugins))
                   ActionPillData(
                     icon: _scanExcluded ? Icons.visibility_rounded : Icons.visibility_off_rounded,
+                    id: 'scan',
                     label: _scanExcluded ? l.seriesIncludeInScan : l.seriesExcludeFromScan,
                     onTap: () async {
                       final next = !_scanExcluded;
-                      await UpcomingReleasesService.setNeverScan(widget.seriesId!, next);
-                      if (mounted) setState(() => _scanExcluded = next);
+                      final saved = await UpcomingReleasesService.setNeverScanFor(
+                          _scanServer, widget.libraryId, widget.seriesId!, next);
+                      if (mounted && saved) setState(() => _scanExcluded = next);
                     }),
-                ActionPillData(icon: Icons.search_rounded, label: l.seriesBooksFindMissingTitle,
+                ActionPillData(icon: Icons.search_rounded, id: 'missing', label: l.seriesBooksFindMissingTitle,
                   onTap: _findOnAudible),
     ];
+  }
+
+  Future<void> _loadScanChoice(String seriesId) async {
+    final server = await CompanionSeries.session(context.read<AuthProvider>());
+    final choice = await UpcomingReleasesService.neverScanFor(server, widget.libraryId, seriesId);
+    if (!mounted) return;
+    setState(() {
+      _scanServer = server;
+      _scanExcluded = choice.excluded;
+      _scanCanChange = choice.canChange;
+    });
   }
 
   Future<void> _downloadAll() async {
@@ -1549,7 +1536,7 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
             _upNextButton(nextUp, seriesProgress, seriesPercent, accent, onAccent, tt),
           ],
           const SizedBox(height: 10),
-          _pillRow(cs, accent),
+          _actionTiles(accent),
         ])),
       ];
 
@@ -1566,7 +1553,7 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
       ),
       padding: EdgeInsets.fromLTRB(16 + clear.left, 0, 16 + clear.right, 6),
       child: Column(children: [
-        SizedBox(height: ModalSurface.isDesktopOf(context) ? 24 : 12),
+        SizedBox(height: (ModalSurface.isDesktopOf(context) ? 24 : 12) + (BookDetailsCardScope.maybeOf(context)?.topInset ?? 0)),
         // A desktop dialog has nothing to drag.
         if (!ModalSurface.isDesktopOf(context)) ...[
           Center(
@@ -1731,6 +1718,16 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
             .clamp(0, 100)
             .round();
     final coverUrl = lib.getCoverUrl(bookId);
+    Widget picture() => coverUrl != null
+        ? (!AppPlatform.lacksDownloads && isLocalFilePath(coverUrl)
+            ? Image.file(File(coverUrl), fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) => _placeholder(cs))
+            : CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, 
+                imageUrl: coverUrl, fit: BoxFit.cover,
+                httpHeaders: lib.mediaHeaders,
+                placeholder: (_, __) => _placeholder(cs),
+                errorWidget: (_, __, ___) => _placeholder(cs)))
+        : _placeholder(cs);
     final isOnAbsorbing = lib.isOnAbsorbingList(bookId);
 
     return Padding(
@@ -1769,19 +1766,13 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
               child: Row(children: [
                 AspectRatio(
                   aspectRatio: 1,
+                  // So the book's details grow out of this cover.
+                  child: CoverOrigin(
+                  item: book,
+                  radius: 14,
+                  cover: picture(),
                   child: Stack(children: [
-                    Positioned.fill(
-                      child: coverUrl != null
-                          ? (!AppPlatform.lacksDownloads && isLocalFilePath(coverUrl)
-                              ? Image.file(File(coverUrl), fit: BoxFit.cover,
-                                  errorBuilder: (_, __, ___) => _placeholder(cs))
-                              : CachedNetworkImage(imageRenderMethodForWeb: ImageRenderMethodForWeb.HttpGet, 
-                                  imageUrl: coverUrl, fit: BoxFit.cover,
-                                  httpHeaders: lib.mediaHeaders,
-                                  placeholder: (_, __) => _placeholder(cs),
-                                  errorWidget: (_, __, ___) => _placeholder(cs)))
-                          : _placeholder(cs),
-                    ),
+                    Positioned.fill(child: picture()),
                     if (sequence != null && sequence.isNotEmpty)
                       Positioned(top: 4, left: 4,
                         child: Container(
@@ -1817,6 +1808,7 @@ class _SeriesBooksSheetState extends State<SeriesBooksSheet> {
                         child: CoverStateBadges(isDownloaded: isDownloaded, isFinished: isFinished, isSkimmed: isSkimmed),
                       ),
                   ]),
+                  ),
                 ),
                 Expanded(
                   child: Padding(

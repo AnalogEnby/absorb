@@ -14,13 +14,17 @@ class WebLocation {
   const WebLocation(this.tab, {this.section, this.popup});
 
   static const tabs = ['home', 'library', 'absorbing', 'stats', 'settings'];
-  static const _popupKinds = ['book', 'read', 'admin', 'page'];
+  static const _popupKinds = ['book', 'read', 'admin', 'series-scan', 'page'];
+
+  /// Pages opened from Settings that have an address of their own, such as
+  /// `#/settings/reading-now`.
+  static const settingsPages = ['companion', 'announcements', 'recommendations', 'reading-now', 'ratings'];
 
   final String tab;
   final String? section;
 
-  /// `book/<id>`, `read/<id>`, `admin`, or `page/<n>` for a page that has no
-  /// address of its own.
+  /// `book/<id>`, `read/<id>`, `admin`, `series-scan`, or `page/<n>` for a
+  /// page that has no address of its own.
   final String? popup;
 
   String get base => section == null ? '/$tab' : '/$tab/$section';
@@ -28,6 +32,7 @@ class WebLocation {
 
   static String bookPopup(String itemId) => 'book/${Uri.encodeComponent(itemId)}';
   static const adminPopup = 'admin';
+  static const seriesScanPopup = 'series-scan';
   static String readerPopup(String itemId) => 'read/${Uri.encodeComponent(itemId)}';
 
   /// The book id of a `book/<id>` pop-up.
@@ -58,7 +63,10 @@ class WebLocation {
     if (parts.isEmpty || !tabs.contains(parts.first)) return null;
     final tab = parts.removeAt(0);
     String? section;
-    if (tab == 'settings' && parts.isNotEmpty && !_popupKinds.contains(parts.first)) {
+    if (tab == 'settings' &&
+        parts.isNotEmpty &&
+        !_popupKinds.contains(parts.first) &&
+        !settingsPages.contains(parts.first)) {
       section = slug(parts.removeAt(0));
       // General is what the settings tab opens on, so it has no part of
       // its own.
@@ -67,8 +75,10 @@ class WebLocation {
     String? popup;
     if (parts.length == 2 && (parts.first == 'book' || parts.first == 'read' || parts.first == 'page')) {
       popup = '${parts.first}/${parts[1]}';
-    } else if (parts.length == 1 && parts.first == 'admin') {
-      popup = adminPopup;
+    } else if (parts.length == 1 && (parts.first == adminPopup || parts.first == seriesScanPopup)) {
+      popup = parts.first;
+    } else if (parts.length == 1 && tab == 'settings' && settingsPages.contains(parts.first)) {
+      popup = parts.first;
     }
     return WebLocation(tab, section: section, popup: popup);
   }

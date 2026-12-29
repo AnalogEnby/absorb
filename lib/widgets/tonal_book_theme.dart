@@ -12,6 +12,7 @@ import '../main.dart'
         useColorEverywhereNotifier;
 import '../utils/cover_accent.dart';
 import '../utils/tonal_scheme.dart';
+import 'card_backdrop.dart';
 
 /// True while the app's background is Tonal. Flat and e-ink win over it.
 bool get tonalLook => tonalNotifier.value && !flatNotifier.value && !einkModeNotifier.value;
@@ -50,10 +51,12 @@ ThemeData tonalBookThemeData(ThemeData theme, Color cover) {
 /// Puts a book's sheet in that book's own color while the app's background
 /// is Tonal. The sheet reports its cover color with [setCover] once it knows
 /// it; until then, and with Tonal off, the app's theme passes through
-/// untouched.
+/// untouched. A details [card] wears the player card's Tonal colors when
+/// that is the card background.
 class TonalBookTheme extends StatefulWidget {
-  const TonalBookTheme({super.key, required this.child});
+  const TonalBookTheme({super.key, this.card = false, required this.child});
 
+  final bool card;
   final Widget child;
 
   static void setCover(BuildContext context, Color? cover) =>
@@ -96,6 +99,10 @@ class _TonalBookThemeState extends State<TonalBookTheme> {
       builder: (context, child) {
         final theme = Theme.of(context);
         final cover = _cover;
+        final cardColor = widget.card && detailsCardBackground() == 'tonal' ? cardBackdropColor(cover) : null;
+        if (cardColor != null) {
+          return Theme(data: tonalCardThemeData(theme, cardColor), child: OnCoverCard(child: child!));
+        }
         final ownColor = cover != null &&
             tonalLook &&
             !(colorSourceNotifier.value == 'manual' && useColorEverywhereNotifier.value);
@@ -108,6 +115,43 @@ class _TonalBookThemeState extends State<TonalBookTheme> {
     );
   }
 }
+
+/// Marks what is under it as drawn on a card in its cover's color.
+class OnCoverCard extends InheritedWidget {
+  const OnCoverCard({super.key, required super.child});
+
+  static bool of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<OnCoverCard>() != null;
+
+  @override
+  bool updateShouldNotify(OnCoverCard old) => false;
+}
+
+/// The text color faded to [alpha], for words and marks that step back. A
+/// see-through gray goes muddy over a cover's color, so on such a card it
+/// is a solid shade instead, kept far enough from the card to read: more
+/// for words that are meant to be read, less for ones that are done with.
+Color fadedInk(BuildContext context, double alpha) {
+  final cs = Theme.of(context).colorScheme;
+  final faded = cs.onSurface.withValues(alpha: alpha);
+  if (!OnCoverCard.of(context)) return faded;
+  final least = alpha >= 0.65 ? 6.0 : (alpha >= 0.45 ? 4.5 : 3.2);
+  return _inkOnCard(cs, Color.alphaBlend(faded, _hardestOf(cs)), least);
+}
+
+/// [color] as it is, or on a card in its cover's color moved until it
+/// reads there: a fixed green, say, that the card's color would swallow.
+Color inkOnCard(BuildContext context, Color color) =>
+    OnCoverCard.of(context) ? _inkOnCard(Theme.of(context).colorScheme, color, 4.5) : color;
+
+Color _hardestOf(ColorScheme cs) => cs.brightness == Brightness.dark ? cs.surfaceBright : cs.surface;
+
+Color _inkOnCard(ColorScheme cs, Color color, double least) => readableColor(
+      color.withValues(alpha: 1),
+      _hardestOf(cs),
+      lighten: cs.brightness == Brightness.dark,
+      least: least,
+    );
 
 /// A widget state that knows which cover color the pop-ups it opens should
 /// wear. The player card is one: its chapters, sleep timer and the rest match

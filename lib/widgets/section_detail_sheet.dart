@@ -17,7 +17,9 @@ import 'episode_detail_sheet.dart';
 import 'absorb_placement.dart';
 import 'swipe_action.dart';
 import 'stackable_sheet.dart';
+import '../utils/episode_key.dart';
 import '../utils/local_path.dart';
+import 'book_details_card.dart';
 
 /// Open the right detail sheet for a section entity: episode detail for
 /// podcast entries (which carry a `recentEpisode`), book detail otherwise.
@@ -153,7 +155,7 @@ class _SectionDetailSheetState extends State<SectionDetailSheet> {
         final author = episode != null
             ? (metadata['title'] as String? ?? '')
             : (metadata['authorName'] as String? ?? '');
-        final coverUrl = lib.getCoverUrl(itemId);
+        final coverUrl = lib.getCoverUrl(episodeKeyFor(itemId, episodeId));
         final isExplicit = PlayerSettings.showExplicitBadge &&
             metadata['explicit'] == true;
         final progress = episodeId != null
@@ -185,7 +187,7 @@ class _SectionDetailSheetState extends State<SectionDetailSheet> {
                   AspectRatio(
                     aspectRatio: widget.coverAspectRatio,
                     child: Stack(children: [
-                      Positioned.fill(child: _cover(coverUrl, lib, cs)),
+                      Positioned.fill(child: coverToGrowFrom(item, radius: 14, _cover(coverUrl, lib, cs))),
                       if (isExplicit) _explicitBadge(l),
                       if (progress > 0 && !isFinished) _progressBar(cs, progress),
                       if (isFinished || isDownloaded)
@@ -272,7 +274,7 @@ class _SectionDetailSheetState extends State<SectionDetailSheet> {
         final author = episode != null
             ? (metadata['title'] as String? ?? '')
             : (metadata['authorName'] as String? ?? '');
-        final coverUrl = lib.getCoverUrl(itemId);
+        final coverUrl = lib.getCoverUrl(episodeKeyFor(itemId, episodeId));
         final isExplicit = PlayerSettings.showExplicitBadge &&
             metadata['explicit'] == true;
         final progress = episodeId != null
@@ -296,7 +298,7 @@ class _SectionDetailSheetState extends State<SectionDetailSheet> {
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(10),
                   child: Stack(children: [
-                    Positioned.fill(child: _cover(coverUrl, lib, cs)),
+                    Positioned.fill(child: coverToGrowFrom(item, radius: 10, _cover(coverUrl, lib, cs))),
                     if (isExplicit) _explicitBadge(l),
                     if (progress > 0 && !isFinished)
                       _progressBar(cs, progress),

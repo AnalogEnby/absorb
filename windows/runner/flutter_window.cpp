@@ -35,6 +35,12 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), GetHandle(), [this] {
         if (window_backdrop_channel_) window_backdrop_channel_->Reapply();
       });
+  full_screen_channel_ = std::make_unique<FullScreenChannel>(
+      flutter_controller_->engine()->messenger(), GetHandle(), [this] {
+        if (window_backdrop_channel_) window_backdrop_channel_->Reapply();
+      });
+  startup_channel_ = std::make_unique<StartupChannel>(
+      flutter_controller_->engine()->messenger());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -50,6 +56,8 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  startup_channel_ = nullptr;
+  full_screen_channel_ = nullptr;
   mini_window_channel_ = nullptr;
   window_backdrop_channel_ = nullptr;
   media_controls_channel_ = nullptr;

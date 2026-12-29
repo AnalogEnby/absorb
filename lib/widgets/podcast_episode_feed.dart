@@ -17,6 +17,7 @@ import '../services/scoped_prefs.dart';
 import '../utils/app_platform.dart';
 import 'card_buttons.dart' show showErrorToast;
 import 'episode_list_sheet.dart';
+import 'book_details_card.dart' show CoverOrigin;
 import 'episode_row.dart';
 import 'overlay_toast.dart';
 import 'swipe_action.dart';
@@ -417,8 +418,8 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
     return meta?['title'] as String? ?? ep['podcastTitle'] as String? ?? '';
   }
 
-  Widget _showCover(LibraryProvider lib, String showId, ColorScheme cs) {
-    final url = lib.getCoverUrl(showId, width: 96);
+  Widget _showCover(LibraryProvider lib, String key, ColorScheme cs, {bool clipped = true}) {
+    final url = lib.getCoverUrl(key, width: 96);
     final placeholder = Container(
       width: 48,
       height: 48,
@@ -426,7 +427,7 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
       child: Icon(Icons.podcasts_rounded, size: 22, color: cs.onSurfaceVariant),
     );
     return ClipRRect(
-      borderRadius: BorderRadius.circular(8),
+      borderRadius: BorderRadius.circular(clipped ? 8 : 0),
       child: url == null
           ? placeholder
           // Downloaded shows resolve to a local file path.
@@ -443,6 +444,7 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
               httpHeaders: lib.mediaHeaders,
               width: 48,
               height: 48,
+              memCacheWidth: 144,
               fit: BoxFit.cover,
               errorWidget: (_, __, ___) => placeholder,
             ),
@@ -472,7 +474,7 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
     final episodeId = ep['id'] as String? ?? '';
     final title = ep['title'] as String? ?? '';
     final duration = (ep['duration'] as num?)?.toDouble() ?? 0;
-    final coverUrl = api.getCoverUrl(showId);
+    final coverUrl = api.coverForEpisode(showId, episodeId);
     final chapters = ep['chapters'] as List<dynamic>? ?? [];
     final showTitle = _showTitleOf(ep);
 
@@ -523,7 +525,7 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
       itemId: '$showId-$episodeId',
       title: ep['title'] as String? ?? '',
       author: _showTitleOf(ep),
-      coverUrl: api.getCoverUrl(showId),
+      coverUrl: api.coverForEpisode(showId, episodeId),
       episodeId: episodeId,
       libraryId: ep['libraryId'] as String? ?? widget.libraryId,
     );
@@ -705,7 +707,12 @@ class _PodcastEpisodeFeedState extends State<PodcastEpisodeFeed> {
                             context,
                             _podcastItemOf(ep),
                           ),
-                          child: _showCover(lib, showId, cs),
+                          child: CoverOrigin(
+                            item: _podcastItemOf(ep),
+                            radius: 8,
+                            cover: _showCover(lib, epId.isEmpty ? showId : '$showId-$epId', cs, clipped: false),
+                            child: _showCover(lib, epId.isEmpty ? showId : '$showId-$epId', cs),
+                          ),
                         ),
                       ),
                       Expanded(

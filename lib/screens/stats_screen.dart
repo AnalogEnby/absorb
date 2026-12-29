@@ -12,12 +12,16 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../providers/auth_provider.dart';
 import '../providers/library_provider.dart';
+import '../services/api_service.dart';
 import '../services/audio_player_service.dart';
 import '../services/device_time_zone.dart';
 import '../services/scoped_prefs.dart';
 import '../services/user_account_service.dart';
+import '../services/year_review.dart';
 import '../utils/desktop_workspace.dart';
+import '../utils/episode_key.dart';
 import '../utils/stats_calendar.dart';
+import '../utils/stats_streak.dart';
 import '../widgets/absorb_page_header.dart';
 import '../widgets/absorb_slider.dart';
 import '../widgets/adaptive_modal.dart';
@@ -26,6 +30,8 @@ import '../widgets/stats_charts.dart';
 import '../widgets/stats_tints.dart';
 import '../widgets/day_sessions_sheet.dart';
 import '../widgets/listening_session_card.dart';
+import '../widgets/review_span_picker.dart';
+import '../widgets/year_review_card.dart' show reviewBarName, reviewDuration;
 import '../widgets/overlay_toast.dart';
 import '../main.dart' show flatNotifier;
 import '../widgets/cover_glow.dart';
@@ -69,10 +75,14 @@ class _StatsScreenState extends State<StatsScreen>
   double _selectedDaySeconds = 0;
   double _timeSavedSeconds = 0;
   DateTime? _timeSavedSince;
-  int _yirYear = DateTime.now().year;
+  // Null until the length picked last time is read back.
+  ReviewSpan? _yirSpan;
   Map<String, dynamic>? _yirData;
   bool _yirLoading = false;
-  int? _yirLoadedYear;
+  ReviewSpan? _yirLoadedSpan;
+  int _yirGeneration = 0;
+  final Map<ReviewSpan, Map<String, dynamic>> _yirKept = {};
+  static const _kReviewPeriod = 'stats_review_period';
   // BookOrbit keeps listening and reading apart: 'all', 'listening' or
   // 'reading'.
   String _media = 'all';
@@ -90,10 +100,6 @@ class _StatsScreenState extends State<StatsScreen>
     'finished', 'sources', 'habits', 'yearreview',
   ];
 
-  static const _monthNames = [
-    'January', 'February', 'March', 'April', 'May', 'June',
-    'July', 'August', 'September', 'October', 'November', 'December',
-  ];
   late Animation<double> _animValue;
 
   static const int _sessionsPerPage = 10;
@@ -101,6 +107,7 @@ class _StatsScreenState extends State<StatsScreen>
   bool _hasMoreSessions = true;
   bool _isLoadingMoreSessions = false;
   final ScrollController _scrollController = ScrollController();
+  StreamSubscription<int?>? _serverGoalSub;
 
   @override
   void initState() {
@@ -111,11 +118,18 @@ class _StatsScreenState extends State<StatsScreen>
         CurvedAnimation(parent: _animController, curve: Curves.easeOutCubic);
     _scrollController.addListener(_onScroll);
     PlayerSettings.settingsChanged.addListener(_onSettingsChanged);
+    _serverGoalSub = YearBookGoalResult.saved.listen(_onServerGoalSaved);
     _loadStats();
     _loadGoalSettings();
     SharedPreferences.getInstance().then((prefs) {
       final media = prefs.getString(_kMedia);
-      if (mounted && media != null && media != _media) setState(() => _media = media);
+      final period = ReviewPeriod.values.firstWhere((p) => p.name == prefs.getString(_kReviewPeriod),
+          orElse: () => ReviewPeriod.year);
+      if (!mounted) return;
+      setState(() {
+        if (media != null) _media = media;
+        _yirSpan ??= reviewSpansFor(period, DateTime.now(), _weekStart).first;
+      });
     });
   }
 
@@ -150,8 +164,10 @@ class _StatsScreenState extends State<StatsScreen>
   Map<String, dynamic> _kindDays(Object? days) =>
       days is Map ? days.cast<String, dynamic>() : const {};
 
+  /// On BookOrbit the account's yearly goal is the book goal, and a goal set
+  /// on the device is not used.
   int get _bookGoalOrServer {
-    if (_bookGoal > 0) return _bookGoal;
+    if (_bookGoal > 0 && !context.read<AuthProvider>().isBookOrbit) return _bookGoal;
     final bo = _stats?['bookOrbit'];
     return bo is Map ? (bo['goalBooks'] as num?)?.toInt() ?? 0 : 0;
   }
@@ -160,6 +176,7 @@ class _StatsScreenState extends State<StatsScreen>
   void dispose() {
     _scrollController.removeListener(_onScroll);
     PlayerSettings.settingsChanged.removeListener(_onSettingsChanged);
+    _serverGoalSub?.cancel();
     _scrollController.dispose();
     _animController.dispose();
     super.dispose();
@@ -195,6 +212,15 @@ class _StatsScreenState extends State<StatsScreen>
 
   void _onSettingsChanged() => _loadGoalSettings();
 
+  void _onServerGoalSaved(int? books) {
+    final bo = _stats?['bookOrbit'];
+    if (!mounted || bo is! Map) return;
+    setState(() => _stats = {
+          ..._stats!,
+          'bookOrbit': <String, dynamic>{...bo, 'goalBooks': books},
+        });
+  }
+
   Future<void> _loadGoalSettings() async {
     final minutes = <String, int>{
       for (final p in PlayerSettings.statsGoalPeriods)
@@ -228,20 +254,89 @@ class _StatsScreenState extends State<StatsScreen>
     });
   }
 
-  Future<void> _loadYearReview(int year) async {
+  void _pickReview(ReviewSpan span) {
+    if (span.period != _yirSpan?.period) {
+      SharedPreferences.getInstance().then((prefs) => prefs.setString(_kReviewPeriod, span.period.name));
+    }
+    _loadReview(span);
+  }
+
+  Future<void> _loadReview(ReviewSpan span) async {
     final api = context.read<AuthProvider>().apiService;
     if (api == null) return;
+    final generation = ++_yirGeneration;
+    final kept = _yirKept[span];
     setState(() {
-      _yirYear = year;
-      _yirLoading = true;
+      _yirSpan = span;
+      _yirLoading = kept == null;
+      if (kept != null) {
+        _yirData = kept;
+        _yirLoadedSpan = span;
+      }
     });
-    final data = await api.getMyYearStats(year);
-    if (!mounted) return;
+    if (kept != null) return;
+    final data = await _reviewOf(api, span);
+    if (!mounted || generation != _yirGeneration) return;
+    if (data != null && data['missingWeeks'] == null) _yirKept[span] = data;
     setState(() {
       _yirData = data;
-      _yirLoadedYear = year;
+      _yirLoadedSpan = span;
       _yirLoading = false;
     });
+  }
+
+  /// The servers only add up whole years, so anything else is worked out from
+  /// the sessions and put in the same shape.
+  Future<Map<String, dynamic>?> _reviewOf(ApiService api, ReviewSpan span) async {
+    final year = span.wholeYear;
+    final thisYear = DateTime.now().year;
+    final lib = context.read<LibraryProvider>();
+    if (year != null) {
+      // Books taken off this year's finished list are not counted, the same
+      // as on the picture and under Books this year.
+      final off = year == thisYear ? _hiddenFinishedIn(lib, year) : 0;
+      final data = await api.getMyYearStats(year);
+      final finished = data?['numBooksFinished'];
+      if (data == null || off == 0 || finished is! num) return data;
+      return {...data, 'numBooksFinished': max(0, finished.toInt() - off)};
+    }
+    final splits = _stats?['bookOrbit'] != null;
+    final hidden = span.years.contains(thisYear) ? lib.yearHiddenIds : const <String>{};
+    var source = await api.yearReviewSource(span);
+    if (source == null) return null;
+    if (hidden.isNotEmpty) source = source.withoutFinished(hidden, thisYear);
+    final all = buildYearReview(source, const YearReviewFilter(podcasts: true));
+    final books = source.hasPodcasts ? buildYearReview(source, const YearReviewFilter()) : all;
+    final top = all.topBar;
+    return {
+      'totalListeningTime': all.listeningSeconds,
+      if (splits) 'bookOrbitReadingTime': all.readingSeconds,
+      if (splits) 'bookOrbitActiveDays': all.activeDays,
+      'totalListeningSessions': all.sessions,
+      'numBooksFinished': books.booksFinished,
+      'numBooksListened': books.booksOpened,
+      'booksWithCovers': [for (final b in books.books.take(30)) if (b.id.isNotEmpty) b.id],
+      'topAuthors': [for (final a in books.topAuthors) {'name': a.name, 'time': a.seconds}],
+      if (span.period == ReviewPeriod.year && top != null)
+        'mostListenedMonth': {'month': span.bars[top].month - 1},
+      if (span.period != ReviewPeriod.year && top != null) 'busiestDay': span.bars[top],
+      if (span.period != ReviewPeriod.year && books.topBooks.isNotEmpty) 'topBook': books.topBooks.first.title,
+      if (source.missingWeeks > 0) 'missingWeeks': source.missingWeeks,
+    };
+  }
+
+  int _hiddenFinishedIn(LibraryProvider lib, int year) {
+    var count = 0;
+    for (final id in lib.yearHiddenIds) {
+      final progress = lib.getProgressData(id);
+      final at = progress?['finishedAt'];
+      if (progress?['isFinished'] == true &&
+          at is num &&
+          DateTime.fromMillisecondsSinceEpoch(at.toInt()).year == year) {
+        count++;
+      }
+    }
+    return count;
   }
 
   void _selectDay(String section, String key, double seconds) {
@@ -482,7 +577,13 @@ class _StatsScreenState extends State<StatsScreen>
                   ? _errorState(tt, cs, l)
                   : RefreshIndicator(
                       onRefresh: () async {
-                        setState(() => _isLoading = true);
+                        setState(() {
+                          _isLoading = true;
+                          _yirKept.clear();
+                          _yirLoadedSpan = null;
+                          final span = _yirSpan;
+                          if (span != null && span.rolling) _yirSpan = ReviewSpan.past(span.period, DateTime.now());
+                        });
                         await _loadStats();
                       },
                       color: cs.primary,
@@ -516,7 +617,11 @@ class _StatsScreenState extends State<StatsScreen>
     ]));
   }
 
-  Widget _buildContent(ColorScheme cs, TextTheme tt, AppLocalizations l) {
+  Widget _buildContent(ColorScheme cs, TextTheme tt, AppLocalizations l) => LayoutBuilder(
+      builder: (context, box) => _buildPage(cs, tt, l, wide: box.maxWidth >= 900));
+
+  /// [wide] is a pane with room for two charts side by side.
+  Widget _buildPage(ColorScheme cs, TextTheme tt, AppLocalizations l, {required bool wide}) {
     final bo = _stats!['bookOrbit'] as Map<String, dynamic>?;
     final dailyMap = _countedDays(_stats!);
     // The split by day can reach back less far than the totals do.
@@ -539,7 +644,7 @@ class _StatsScreenState extends State<StatsScreen>
     final chartData = _lastNDays(dailyMap, _chartRange);
     final activeDays = _activeDayCount(dailyMap);
     final avgDaily = _averageDailySeconds(dailyMap);
-    final topItems = _topItems();
+    final topItems = _topItems(_topCount + 1);
     // With both kinds showing, the totals say how much of each there was.
     final listenDays = _kindDays(bo?['listenDays']);
     final readDays = _kindDays(bo?['readDays']);
@@ -550,10 +655,12 @@ class _StatsScreenState extends State<StatsScreen>
         bothKinds ? (listening: count(listenDays), reading: count(readDays)) : null;
 
     if (!_statsHidden.contains('yearreview') &&
-        _yirLoadedYear != _yirYear &&
+        _yirSpan != null &&
+        _yirLoadedSpan != _yirSpan &&
         !_yirLoading) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _loadYearReview(_yirYear);
+        final span = _yirSpan;
+        if (mounted && span != null && _yirLoadedSpan != span && !_yirLoading) _loadReview(span);
       });
     }
 
@@ -618,12 +725,19 @@ class _StatsScreenState extends State<StatsScreen>
               tint: StatTint.year,
               onTap: _booksFinishedThisYear > 0
                   ? () async {
+                      final lib = context.read<LibraryProvider>();
+                      final hidden = {...lib.yearHiddenIds};
                       await showFinishedBooksThisYearSheet(context);
-                      if (mounted) {
-                        setState(() => _booksFinishedThisYear = context
-                            .read<LibraryProvider>()
-                            .finishedBooksThisYearCount);
-                      }
+                      if (!mounted) return;
+                      final after = lib.yearHiddenIds;
+                      setState(() {
+                        _booksFinishedThisYear = lib.finishedBooksThisYearCount;
+                        // The review leaves the same books out, so it is counted again.
+                        if (after.length != hidden.length || !after.containsAll(hidden)) {
+                          _yirKept.clear();
+                          _yirLoadedSpan = null;
+                        }
+                      });
                     }
                   : null),
           if (_episodesFinishedThisYear > 0)
@@ -674,14 +788,14 @@ class _StatsScreenState extends State<StatsScreen>
       'dayofweek': [
         _sectionTitle(tt, cs, l.statsDayOfWeek),
         const SizedBox(height: 10),
-        _dayOfWeekChart(cs, tt, l, dailyMap),
+        _dayOfWeekChart(cs, tt, l, dailyMap, tall: wide),
         const SizedBox(height: 28),
       ],
       'timeofday': [
         if (hourValues.any((v) => v > 0)) ...[
           _sectionTitle(tt, cs, l.statsTimeOfDay),
           const SizedBox(height: 10),
-          _timeOfDayChart(cs, tt, l, hourValues),
+          _timeOfDayChart(cs, tt, l, hourValues, tall: wide),
           const SizedBox(height: 28),
         ],
       ],
@@ -692,6 +806,7 @@ class _StatsScreenState extends State<StatsScreen>
           const SizedBox(height: 10),
           _responsiveTwoColumnList(
             topItems.map((item) => _topItemCard(tt, cs, l, item)).toList(),
+            alone: _topCount,
           ),
           SizedBox(height: genres.isEmpty ? 28 : 14),
         ],
@@ -776,8 +891,11 @@ class _StatsScreenState extends State<StatsScreen>
                         IconButton(
                           icon: Icon(Icons.ios_share_rounded, size: 20, color: cs.onSurfaceVariant),
                           tooltip: l.yirShareStats,
-                          onPressed: () => contentNavigator(context).push(
-                              MaterialPageRoute<void>(builder: (_) => const YearReviewScreen())),
+                          // With the review hidden there is no length picked
+                          // here, so the picture opens on its own last one.
+                          onPressed: () => contentNavigator(context).push(MaterialPageRoute<void>(
+                              builder: (_) =>
+                                  YearReviewScreen(span: _statsHidden.contains('yearreview') ? null : _yirSpan))),
                         ),
                       ],
                     ),
@@ -791,8 +909,7 @@ class _StatsScreenState extends State<StatsScreen>
                         padding: const EdgeInsets.only(bottom: 16),
                         child: _zoneNote(cs, tt, l, _zoneMismatch!),
                       ),
-                    for (final id in order)
-                      if (!_statsHidden.contains(id)) ...sections[id]!,
+                    ..._laidOut(order, sections, isWide),
                     if (_sessions.isNotEmpty) ...[
                       _sectionTitle(tt, cs, l.statsRecentSessions),
                       const SizedBox(height: 10),
@@ -824,11 +941,48 @@ class _StatsScreenState extends State<StatsScreen>
     );
   }
 
+  /// The charts that sit two to a row in a wide pane, each with the next
+  /// one of them in the order.
+  static const _halfSections = {'chart', 'dayofweek', 'timeofday', 'finished', 'sources', 'habits'};
+
+  List<Widget> _laidOut(List<String> order, Map<String, List<Widget>> sections, bool wide) {
+    final shown = [
+      for (final id in order)
+        if (!_statsHidden.contains(id) && sections[id]!.isNotEmpty) id,
+    ];
+    if (!wide) return [for (final id in shown) ...sections[id]!];
+    final placed = <String>{};
+    final out = <Widget>[];
+    for (var i = 0; i < shown.length; i++) {
+      final id = shown[i];
+      if (!placed.add(id)) continue;
+      final beside = _halfSections.contains(id)
+          ? shown.skip(i + 1).where((o) => _halfSections.contains(o) && !placed.contains(o)).firstOrNull
+          : null;
+      if (beside == null) {
+        out.addAll(sections[id]!);
+        continue;
+      }
+      placed.add(beside);
+      out.add(Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        for (final half in [id, beside]) ...[
+          if (half == beside) const SizedBox(width: 16),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: sections[half]!),
+          ),
+        ],
+      ]));
+    }
+    return out;
+  }
+
   Widget _responsiveStatsGrid(List<Widget> cards) {
     return LayoutBuilder(
       builder: (context, constraints) {
+        final units = cards.fold(0, (n, card) => n + (card is _WideStat ? 2 : 1));
+        // With the most room every card is on one row, or two even rows.
         final columns = constraints.maxWidth >= 1080
-            ? 4
+            ? max(units <= 6 ? units : (units / 2).ceil(), 4)
             : constraints.maxWidth >= 900
                 ? 3
                 : 2;
@@ -902,10 +1056,13 @@ class _StatsScreenState extends State<StatsScreen>
     return Column(children: rows);
   }
 
-  Widget _responsiveTwoColumnList(List<Widget> cards, {bool twoColumns = true}) {
+  /// [alone] is how many of [cards] show in one column; side by side they
+  /// all do, so one more than that fills the last row.
+  Widget _responsiveTwoColumnList(List<Widget> all, {bool twoColumns = true, int? alone}) {
     return LayoutBuilder(
       builder: (context, constraints) {
         if (!twoColumns || constraints.maxWidth < 900) {
+          final cards = alone == null ? all : all.take(alone).toList();
           if (_expressive) {
             return Column(children: [
               for (var i = 0; i < cards.length; i++)
@@ -917,15 +1074,17 @@ class _StatsScreenState extends State<StatsScreen>
           }
           return Column(children: cards);
         }
-        const spacing = 12.0;
-        final cardWidth = (constraints.maxWidth - spacing) / 2;
-        return Wrap(
-          spacing: spacing,
-          children: [
-            for (final card in cards)
-              SizedBox(width: cardWidth, child: card),
-          ],
-        );
+        // Each row as tall as its taller card, so the two line up.
+        return Column(children: [
+          for (var i = 0; i < all.length; i += 2)
+            IntrinsicHeight(
+              child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Expanded(child: all[i]),
+                const SizedBox(width: 12),
+                Expanded(child: i + 1 < all.length ? all[i + 1] : const SizedBox.shrink()),
+              ]),
+            ),
+        ]);
       },
     );
   }
@@ -975,7 +1134,7 @@ class _StatsScreenState extends State<StatsScreen>
   /// today's weekday highlighted. Averages instead of totals so a year of
   /// Saturdays doesn't read like one monster day.
   Widget _dayOfWeekChart(ColorScheme cs, TextTheme tt, AppLocalizations l,
-      Map<String, dynamic> dailyMap) {
+      Map<String, dynamic> dailyMap, {bool tall = false}) {
     final labels = [
       l.statsScreenDayMon,
       l.statsScreenDayTue,
@@ -1008,7 +1167,8 @@ class _StatsScreenState extends State<StatsScreen>
       decoration: _cardDeco(cs),
       child: Column(children: [
         SizedBox(
-          height: 110,
+          // As tall as the daily chart when the two sit side by side.
+          height: tall ? 120 : 110,
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
@@ -1030,9 +1190,9 @@ class _StatsScreenState extends State<StatsScreen>
                                       fontWeight: FontWeight.w600))),
                         Container(
                           height: max(
-                              (values[i] / barMax * anim).clamp(0.0, 1.0) * 72,
+                              (values[i] / barMax * anim).clamp(0.0, 1.0) * (tall ? 80 : 72),
                               values[i] > 0 ? 4 : 2),
-                          constraints: const BoxConstraints(maxWidth: 72),
+                          constraints: const BoxConstraints(maxWidth: _barMaxWidth),
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(5),
                             color: i == todayIdx
@@ -1217,7 +1377,10 @@ class _StatsScreenState extends State<StatsScreen>
     return values;
   }
 
-  Widget _timeOfDayChart(ColorScheme cs, TextTheme tt, AppLocalizations l, List<double> values) {
+  Widget _timeOfDayChart(ColorScheme cs, TextTheme tt, AppLocalizations l, List<double> values,
+      {bool tall = false}) {
+    // As tall as the finished chart when the two sit side by side.
+    final plot = tall ? 96.0 : 80.0;
     final maxVal = values.fold(0.0, max);
     final peak = values.indexOf(maxVal);
     final anim = _animValue.value;
@@ -1233,14 +1396,14 @@ class _StatsScreenState extends State<StatsScreen>
             style: tt.labelMedium?.copyWith(color: cs.onSurfaceVariant, fontWeight: FontWeight.w600)),
         const SizedBox(height: 12),
         SizedBox(
-          height: 80,
+          height: plot,
           child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
             for (var i = 0; i < 24; i++)
               Expanded(
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 1),
                   child: Container(
-                    height: max((values[i] / maxVal * anim).clamp(0.0, 1.0) * 80, values[i] > 0 ? 3 : 2),
+                    height: max((values[i] / maxVal * anim).clamp(0.0, 1.0) * plot, values[i] > 0 ? 3 : 2),
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(2),
                       color: i == peak
@@ -1257,7 +1420,9 @@ class _StatsScreenState extends State<StatsScreen>
           for (final h in const [0, 6, 12, 18])
             Expanded(
               child: Text(hourLabel(h),
-                  style: TextStyle(color: cs.onSurfaceVariant, fontSize: 10)),
+                  maxLines: 1,
+                  overflow: TextOverflow.clip,
+                  style: TextStyle(color: cs.onSurfaceVariant, fontSize: tall ? 9 : 10)),
             ),
         ]),
       ]),
@@ -1432,31 +1597,24 @@ class _StatsScreenState extends State<StatsScreen>
   }
 
   List<Widget> _yearReviewSection(ColorScheme cs, TextTheme tt) {
-    final thisYear = DateTime.now().year;
-    final years = [for (var y = thisYear; y >= thisYear - 6; y--) y];
-    final header = Row(children: [
-      Expanded(child: _sectionTitle(tt, cs, 'Year in Review')),
-      Container(
-        decoration: BoxDecoration(
-          color: cs.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(10),
+    final l = AppLocalizations.of(context)!;
+    final span = _yirSpan ?? ReviewSpan.year(DateTime.now().year);
+    final title = switch (span.period) {
+      ReviewPeriod.week => l.yirWeekInReview,
+      ReviewPeriod.month => l.yirMonthInReview,
+      ReviewPeriod.year => l.statsYearReview,
+    };
+    final header = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      AnimatedSwitcher(
+        duration: const Duration(milliseconds: 220),
+        layoutBuilder: (current, previous) => Stack(
+          alignment: Alignment.centerLeft,
+          children: [...previous, if (current != null) current],
         ),
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        child: DropdownButtonHideUnderline(
-          child: DropdownButton<int>(
-            value: _yirYear,
-            isDense: true,
-            borderRadius: BorderRadius.circular(12),
-            style: tt.bodyMedium?.copyWith(color: cs.onSurface),
-            items: [
-              for (final y in years) DropdownMenuItem(value: y, child: Text('$y')),
-            ],
-            onChanged: (y) {
-              if (y != null && y != _yirYear) _loadYearReview(y);
-            },
-          ),
-        ),
+        child: KeyedSubtree(key: ValueKey(span.period), child: _sectionTitle(tt, cs, title)),
       ),
+      const SizedBox(height: 6),
+      ReviewSpanPicker(span: span, weekStart: _weekStart, onChanged: _pickReview),
     ]);
 
     final body = <Widget>[];
@@ -1467,19 +1625,23 @@ class _StatsScreenState extends State<StatsScreen>
     final finished = (d?['numBooksFinished'] as num?)?.toInt() ?? 0;
     final listened = (d?['numBooksListened'] as num?)?.toInt() ?? 0;
 
-    if (_yirLoading) {
+    if (d == null && (_yirLoading || _yirLoadedSpan != span)) {
       body.add(const Padding(
         padding: EdgeInsets.symmetric(vertical: 28),
         child: Center(child: AdaptiveSpinner()),
       ));
     } else if (d == null || (totalSeconds <= 0 && sessions == 0 && finished == 0)) {
+      final failed = d == null;
       body.add(Container(
         width: double.infinity,
         decoration: _cardDeco(cs),
-        padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 16),
-        child: Text('Nothing listened in $_yirYear yet',
-            textAlign: TextAlign.center,
-            style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),
+        padding: EdgeInsets.fromLTRB(16, 28, 16, failed ? 12 : 28),
+        child: Column(children: [
+          Text(failed ? l.yirLoadFailedHere : l.yirNothingHere,
+              textAlign: TextAlign.center,
+              style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),
+          if (failed) TextButton(onPressed: () => _loadReview(span), child: Text(l.retry)),
+        ]),
       ));
     } else {
       final api = context.read<AuthProvider>().apiService;
@@ -1511,68 +1673,66 @@ class _StatsScreenState extends State<StatsScreen>
       // BookOrbit sends reading time and active days in place of the books
       // listened, which it doesn't keep by year.
       final readSeconds = (d['bookOrbitReadingTime'] as num?)?.toDouble();
-      final l = AppLocalizations.of(context)!;
-      if (readSeconds != null) {
-        body.add(Row(children: [
-          Expanded(child: _statCard(tt, cs, Icons.headphones_rounded, _formatDuration(totalSeconds), 'Listened')),
-          const SizedBox(width: 8),
-          Expanded(child: _statCard(tt, cs, Icons.auto_stories_rounded, _formatDuration(readSeconds), l.statsYearRead)),
-        ]));
-        body.add(const SizedBox(height: 8));
-        body.add(Row(children: [
-          Expanded(child: _statCard(tt, cs, Icons.menu_book_rounded, '$finished', 'Books finished')),
-          const SizedBox(width: 8),
-          Expanded(child: _statCard(tt, cs, Icons.play_circle_outline_rounded, '$sessions', 'Sessions')),
-        ]));
-        body.add(const SizedBox(height: 8));
-        body.add(Row(children: [
-          Expanded(child: _statCard(tt, cs, Icons.calendar_today_rounded, '${(d['bookOrbitActiveDays'] as num?)?.toInt() ?? 0}', l.statsDaysActive)),
-          const SizedBox(width: 8),
-          const Expanded(child: SizedBox.shrink()),
-        ]));
-      } else {
-        body.add(Row(children: [
-          Expanded(child: _statCard(tt, cs, Icons.headphones_rounded, _formatDuration(totalSeconds), 'Listened')),
-          const SizedBox(width: 8),
-          Expanded(child: _statCard(tt, cs, Icons.menu_book_rounded, '$finished', 'Books finished')),
-        ]));
-        body.add(const SizedBox(height: 8));
-        body.add(Row(children: [
-          Expanded(child: _statCard(tt, cs, Icons.play_circle_outline_rounded, '$sessions', 'Sessions')),
-          const SizedBox(width: 8),
-          Expanded(child: _statCard(tt, cs, Icons.library_books_rounded, '$listened', 'Books listened')),
-        ]));
-      }
+      body.add(_reviewTiles([
+        _statCard(tt, cs, Icons.headphones_rounded, reviewDuration(l, totalSeconds.round()), l.yirListened),
+        if (readSeconds != null)
+          _statCard(tt, cs, Icons.auto_stories_rounded, reviewDuration(l, readSeconds.round()), l.statsYearRead),
+        _statCard(tt, cs, Icons.menu_book_rounded, '$finished', l.yirBooksFinished),
+        _statCard(tt, cs, Icons.play_circle_outline_rounded, '$sessions', l.yirSessions),
+        if (readSeconds != null)
+          _statCard(tt, cs, Icons.calendar_today_rounded, '${(d['bookOrbitActiveDays'] as num?)?.toInt() ?? 0}',
+              l.yirDaysActive)
+        else
+          _statCard(tt, cs, Icons.library_books_rounded, '$listened', l.yirBooksListened),
+      ]));
       body.add(const SizedBox(height: 8));
       body.add(SizedBox(
         width: double.infinity,
         child: FilledButton.tonalIcon(
           onPressed: () => contentNavigator(context).push(MaterialPageRoute<void>(
-            builder: (_) => YearReviewScreen(year: _yirYear),
+            builder: (_) => YearReviewScreen(span: span),
           )),
           icon: const Icon(Icons.ios_share_rounded, size: 18),
-          label: Text(l.yirShareYear),
+          label: Text(switch (span.period) {
+            ReviewPeriod.week => l.yirShareWeek,
+            ReviewPeriod.month => l.yirShareMonth,
+            ReviewPeriod.year => l.yirShareYear,
+          }),
         ),
       ));
+      if (d['missingWeeks'] != null) {
+        body.add(Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Text(l.yirMissingWeeks,
+              textAlign: TextAlign.center, style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+        ));
+      }
       body.add(const SizedBox(height: 14));
 
       final highlights = <Widget>[];
+      if (d['busiestDay'] case final DateTime day) {
+        highlights.add(_yirRow(cs, tt, Icons.calendar_today_rounded, l.yirTopDay,
+            reviewBarName(span, day, l.localeName)));
+      }
+      if (d['topBook'] case final String book when book.isNotEmpty) {
+        highlights.add(_yirRow(cs, tt, Icons.menu_book_rounded, l.yirTopBook, book));
+      }
       final mm = d['mostListenedMonth'];
       if (mm is Map) {
         final name = _monthName((mm['month'] as num?)?.toInt());
         if (name.isNotEmpty) {
-          highlights.add(_yirRow(cs, tt, Icons.calendar_month_rounded, 'Top month', name));
+          highlights.add(_yirRow(cs, tt, Icons.calendar_month_rounded, l.yirTopMonth, name));
         }
       }
       final mn = d['mostListenedNarrator'];
       if (mn is Map && (mn['name']?.toString().isNotEmpty ?? false)) {
         highlights.add(_yirRow(cs, tt, Icons.record_voice_over_rounded,
-            'Top narrator', mn['name'].toString()));
+            l.yirTopNarrator, mn['name'].toString()));
       }
       final lb = d['longestAudiobookFinished'];
       if (lb is Map && (lb['title']?.toString().isNotEmpty ?? false)) {
         highlights.add(_yirRow(cs, tt, Icons.straighten_rounded,
-            'Longest finished', lb['title'].toString()));
+            l.yirLongestFinished, lb['title'].toString()));
       }
       if (highlights.isNotEmpty) {
         body.add(Container(
@@ -1583,11 +1743,46 @@ class _StatsScreenState extends State<StatsScreen>
         body.add(const SizedBox(height: 14));
       }
 
-      body.add(_yirTopList(cs, tt, 'Top authors', d['topAuthors'], 'name'));
-      body.add(_yirTopList(cs, tt, 'Top genres', d['topGenres'], 'genre'));
+      String time(double seconds) => reviewDuration(l, seconds.round());
+      body.add(_yirTopList(cs, tt, l.yirTopAuthors, d['topAuthors'], 'name', time: time));
+      body.add(_yirTopList(cs, tt, l.statsTopGenres, d['topGenres'], 'genre', time: time));
     }
 
-    return [header, const SizedBox(height: 10), ...body, const SizedBox(height: 28)];
+    return [
+      header,
+      const SizedBox(height: 10),
+      // The last numbers stay, dimmed, until the next ones are in.
+      AnimatedSize(
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
+        alignment: Alignment.topCenter,
+        child: IgnorePointer(
+          ignoring: _yirLoading,
+          child: AnimatedOpacity(
+            opacity: _yirLoading && d != null ? 0.35 : 1,
+            duration: const Duration(milliseconds: 220),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: body),
+          ),
+        ),
+      ),
+      const SizedBox(height: 28),
+    ];
+  }
+
+  /// The review's numbers, two to a row. In the Expressive look they join
+  /// into one group, like the cards under Activity.
+  Widget _reviewTiles(List<Widget> tiles) {
+    if (_expressive) return _connectedStatsGrid(tiles, 2);
+    return Column(children: [
+      for (var i = 0; i < tiles.length; i += 2) ...[
+        if (i > 0) const SizedBox(height: 8),
+        Row(children: [
+          Expanded(child: tiles[i]),
+          const SizedBox(width: 8),
+          Expanded(child: i + 1 < tiles.length ? tiles[i + 1] : const SizedBox.shrink()),
+        ]),
+      ],
+    ]);
   }
 
   Widget _yirRow(ColorScheme cs, TextTheme tt, IconData icon, String label, String value) {
@@ -1616,7 +1811,8 @@ class _StatsScreenState extends State<StatsScreen>
     );
   }
 
-  Widget _yirTopList(ColorScheme cs, TextTheme tt, String title, dynamic raw, String labelKey) {
+  Widget _yirTopList(ColorScheme cs, TextTheme tt, String title, dynamic raw, String labelKey,
+      {String Function(double seconds)? time}) {
     final list = (raw as List?)?.whereType<Map>().toList() ?? [];
     if (list.isEmpty) return const SizedBox.shrink();
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -1633,7 +1829,7 @@ class _StatsScreenState extends State<StatsScreen>
               dense: true,
               title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis,
                   style: tt.bodyMedium?.copyWith(color: cs.onSurface)),
-              trailing: Text(_formatDuration(secs),
+              trailing: Text((time ?? _formatDuration)(secs),
                   style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
             );
           }).toList(),
@@ -1643,7 +1839,9 @@ class _StatsScreenState extends State<StatsScreen>
     ]);
   }
 
-  String _monthName(int? m) => (m != null && m >= 0 && m < 12) ? _monthNames[m] : '';
+  String _monthName(int? m) => (m != null && m >= 0 && m < 12)
+      ? DateFormat.MMMM(AppLocalizations.of(context)!.localeName).format(DateTime(2000, m + 1))
+      : '';
 
   // --- GOAL CARD ---
 
@@ -2135,7 +2333,7 @@ class _StatsScreenState extends State<StatsScreen>
                                       fontWeight: FontWeight.w600))),
                         Container(
                           height: max(ratio * 80, d.seconds > 0 ? 4 : 2),
-                          constraints: const BoxConstraints(maxWidth: 72),
+                          constraints: const BoxConstraints(maxWidth: _barMaxWidth),
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(dense ? 2 : 5),
                             color: isSelected
@@ -2174,7 +2372,29 @@ class _StatsScreenState extends State<StatsScreen>
 
   // --- TOP ITEMS ---
 
-  List<_TopItem> _topItems() {
+  /// How many of the most listened show in one column.
+  static const _topCount = 5;
+
+  /// Bars stop growing here, so a week in a wide card is not seven slabs.
+  static const _barMaxWidth = 112.0;
+
+  // Sessions made by the server carry the authors as a list.
+  static String _authorOf(Map? meta) {
+    final name = meta?['authorName'];
+    if (name is String && name.isNotEmpty) return name;
+    final authors = meta?['authors'];
+    if (authors is List) {
+      final names = [
+        for (final a in authors)
+          if ((a is Map ? a['name'] : a) case final String n when n.isNotEmpty) n,
+      ];
+      if (names.isNotEmpty) return names.join(', ');
+    }
+    final one = meta?['author'];
+    return one is String ? one : '';
+  }
+
+  List<_TopItem> _topItems(int count) {
     // Prefer the server's all-time per-item totals from /me/listening-stats,
     // which sum every session. The _sessions list below is only the paginated
     // recently-loaded page, so aggregating it under-counts older books and
@@ -2189,13 +2409,13 @@ class _StatsScreenState extends State<StatsScreen>
         if (title.isEmpty) continue;
         items.add(_TopItem(
           title: title,
-          author: meta?['authorName'] as String? ?? '',
+          author: _authorOf(meta),
           totalSeconds: _safeNum(v['timeListening']),
           sessionCount: 0, // server totals don't carry a session count
         ));
       }
       items.sort((a, b) => b.totalSeconds.compareTo(a.totalSeconds));
-      return items.take(5).toList();
+      return items.take(count).toList();
     }
 
     // Fallback (no stats loaded yet / offline): aggregate whatever sessions
@@ -2228,7 +2448,7 @@ class _StatsScreenState extends State<StatsScreen>
     }
     final items = byTitle.values.toList()
       ..sort((a, b) => b.totalSeconds.compareTo(a.totalSeconds));
-    return items.take(5).toList();
+    return items.take(count).toList();
   }
 
   Widget _topItemCard(TextTheme tt, ColorScheme cs, AppLocalizations l, _TopItem item) {
@@ -2444,18 +2664,10 @@ class _StatsScreenState extends State<StatsScreen>
   }
 
   int _currentStreak(Map<String, dynamic> dailyMap) {
-    int streak = 0;
-    final now = DateTime.now();
-    int startOffset = _daySeconds(dailyMap, _dateKey(now)) > 0 ? 0 : 1;
-    for (int i = startOffset; i < 365; i++) {
-      if (_daySeconds(dailyMap, _dateKey(now.subtract(Duration(days: i)))) >
-          0) {
-        streak++;
-      } else {
-        break;
-      }
-    }
-    return streak;
+    return calendarStreakDays(
+      DateTime.now(),
+      (day) => _daySeconds(dailyMap, _dateKey(day)) > 0,
+    );
   }
 
   int _longestStreak(Map<String, dynamic> dailyMap) {
@@ -2464,8 +2676,10 @@ class _StatsScreenState extends State<StatsScreen>
     DateTime? lastDate;
     for (final key in keys) {
       if (_daySeconds(dailyMap, key) <= 0) continue;
-      final date = DateTime.tryParse(key);
-      if (date == null) continue;
+      final parsed = DateTime.tryParse(key);
+      if (parsed == null) continue;
+      // UTC, or the 23 hour day when clocks go forward ends the streak.
+      final date = DateTime.utc(parsed.year, parsed.month, parsed.day);
       if (lastDate != null && date.difference(lastDate).inDays == 1) {
         current++;
       } else {
@@ -2957,7 +3171,7 @@ class SessionDetailsSheetState extends State<SessionDetailsSheet> {
 
     final media = fullItem['media'] as Map<String, dynamic>? ?? {};
     final metadata = media['metadata'] as Map<String, dynamic>? ?? {};
-    final coverUrl = lib.getCoverUrl(itemId);
+    final coverUrl = lib.getCoverUrl(episodeKeyFor(itemId, episodeId));
 
     String title;
     String author;
@@ -3120,7 +3334,8 @@ class SessionDetailsSheetState extends State<SessionDetailsSheet> {
     final updatedAt = s['updatedAt'];
 
     final lib = context.read<LibraryProvider>();
-    final coverUrl = itemId != null ? lib.getCoverUrl(itemId) : null;
+    final epId = s['episodeId'];
+    final coverUrl = itemId != null ? lib.getCoverUrl(epId is String ? episodeKeyFor(itemId, epId) : itemId) : null;
 
     return AdaptiveDraggableScrollableSheet(
       initialChildSize: 0.7,

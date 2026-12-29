@@ -6,6 +6,7 @@ import '../services/window_backdrop.dart';
 import '../utils/desktop_workspace.dart';
 import 'desktop_wheel_scroll_region.dart';
 import 'glass_look.dart';
+import 'reduce_motion.dart';
 import 'tonal_book_theme.dart';
 
 /// Opens a bottom sheet. It is [showModalBottomSheet] with the same options,
@@ -43,15 +44,18 @@ Future<T?> showAppSheet<T>({
   AnimationStyle? sheetAnimationStyle,
   bool glass = false,
 }) {
-  final motion = sheetAnimationStyle ??
-      (glassLook && transitionAnimationController == null && !MediaQuery.disableAnimationsOf(context)
-          ? glassSheetMotion
-          : null);
+  final motion = MediaQuery.disableAnimationsOf(context)
+      ? AnimationStyle.noAnimation
+      : pacedStyle(
+          sheetAnimationStyle ?? (glassLook && transitionAnimationController == null ? glassSheetMotion : null),
+          enter: const Duration(milliseconds: 250),
+          exit: const Duration(milliseconds: 200),
+        );
   final solid = backgroundColor == null || backgroundColor.a > 0;
   // Opened from a player card under the Tonal background, the sheet wears
   // that card's book color, which is not always the playing book's.
   final cover = PopupCover.of(context);
-  if (WindowBackdrop.frost.value && solid) {
+  if (_frosted(context) && solid) {
     final theme = PopupCover.themeFor(context);
     final sheetTheme = theme.bottomSheetTheme;
     final outline = shape ?? sheetTheme.shape;
@@ -204,6 +208,20 @@ class FrostedPanel extends StatelessWidget {
     );
   }
 }
+
+/// Pop-ups opened from inside this stay solid with the frosted window look
+/// on. Over a page of a book, its words showing through would be hard to
+/// read past.
+class SolidPopups extends InheritedWidget {
+  const SolidPopups({super.key, required super.child});
+
+  static bool of(BuildContext context) => context.getInheritedWidgetOfExactType<SolidPopups>() != null;
+
+  @override
+  bool updateShouldNotify(SolidPopups oldWidget) => false;
+}
+
+bool _frosted(BuildContext context) => WindowBackdrop.frost.value && !SolidPopups.of(context);
 
 /// A fill that sheet content paints over its own surface. In a frosted
 /// desktop dialog it is thinned to [keep] of its strength, so the frost
@@ -559,7 +577,7 @@ Future<T?> showDesktopModalDialog<T>({
         ),
       );
   // With the frosted look on, the panel is frosted over what is behind it.
-  final frosted = WindowBackdrop.frost.value;
+  final frosted = _frosted(context);
   Widget surface(BuildContext dialogContext) => frosted
       ? FrostedPanel(fill: bg, child: body(dialogContext))
       : body(dialogContext);
@@ -568,6 +586,7 @@ Future<T?> showDesktopModalDialog<T>({
       context: context,
       useRootNavigator: true,
       barrierDismissible: isDismissible,
+      animationStyle: MediaQuery.disableAnimationsOf(context) ? AnimationStyle.noAnimation : null,
       barrierColor: Colors.transparent,
       builder: (dialogContext) => PopupCover.wrap(cover, DesktopWheelScrollRegion(
         child: Stack(
@@ -599,6 +618,7 @@ Future<T?> showDesktopModalDialog<T>({
     context: context,
     useRootNavigator: true,
     barrierDismissible: isDismissible,
+    animationStyle: MediaQuery.disableAnimationsOf(context) ? AnimationStyle.noAnimation : null,
     barrierColor: frosted ? Colors.black.withValues(alpha: 0.3) : null,
     builder: (dialogContext) => PopupCover.wrap(cover, DesktopWheelScrollRegion(
       child: Stack(
@@ -730,6 +750,7 @@ class _DesktopDialogBodyState extends State<_DesktopDialogBody> {
       child: IconButton(
         key: const ValueKey('desktop-dialog-close-button'),
         visualDensity: VisualDensity.compact,
+        tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
         icon: Icon(
           Icons.close_rounded,
           size: 20,

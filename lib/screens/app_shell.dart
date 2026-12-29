@@ -23,12 +23,16 @@ import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:cached_network_image_platform_interface/cached_network_image_platform_interface.dart'
     show ImageRenderMethodForWeb;
+import '../utils/screen_corner.dart';
 import '../utils/cover_accent.dart';
 import '../main.dart'
-    show snappyTransitionsNotifier, einkModeNotifier, coverSeedNotifier, rootNavigatorKey, applyOrientationLock, applyEinkModeTheme;
+    show einkModeNotifier, coverSeedNotifier, colorSourceNotifier, rootNavigatorKey, applyOrientationLock, applyEinkModeTheme;
+import '../services/frame_watch.dart';
+import '../services/full_screen.dart';
 import '../services/scoped_prefs.dart';
 import '../services/native_tab_bar.dart';
 import '../widgets/flip_to_player.dart';
+import '../widgets/reduce_motion.dart';
 import '../widgets/expressive.dart';
 import '../widgets/expressive_floating_nav.dart';
 import 'dart:convert';
@@ -81,6 +85,7 @@ import '../services/window_backdrop.dart';
 import '../services/web_address.dart';
 import '../widgets/desktop_collapsible_sidebar.dart';
 import '../widgets/desktop_now_playing_bar.dart';
+import '../widgets/player_cover_flight.dart';
 import '../widgets/admin_task_indicator.dart';
 import 'absorbing_screen.dart';
 import 'home_screen.dart';
@@ -98,12 +103,17 @@ import '../services/update_checker_service.dart';
 import '../services/watch_update_service.dart';
 import '../widgets/update_dialog.dart';
 import '../widgets/overlay_toast.dart';
+import '../widgets/announcement_popup.dart';
+import '../services/companion_reading.dart';
+import '../services/companion_service.dart';
 import '../widgets/tints.dart';
 import '../utils/app_platform.dart';
 import '../utils/desktop_right_click.dart';
 import '../utils/desktop_workspace.dart';
+import '../utils/episode_key.dart';
 import '../utils/local_path.dart';
 import '../utils/phone_sideways.dart';
+import '../utils/haptics.dart';
 
 class AppShell extends StatefulWidget {
   final bool startOnAbsorbing;
@@ -147,6 +157,9 @@ class AppShell extends StatefulWidget {
     return true;
   }
 
+  /// Whether the shell is up, for a page pushed from a cold start link.
+  static bool get isReady => _AppShellState._instance != null;
+
   /// Open the stats page over whatever is showing. Used by the stats widget.
   /// Returns false when the shell isn't mounted yet so callers can retry
   /// during cold start.
@@ -156,6 +169,19 @@ class AppShell extends StatefulWidget {
     final nav = rootNavigatorKey.currentState;
     if (nav != null && nav.canPop()) nav.popUntil((r) => r.isFirst);
     inst._openStats();
+    return true;
+  }
+
+  /// Show a book the way the app does for the one playing: its card on the
+  /// Absorbing tab, or its details when it has no card there. Used by the
+  /// Continue widget. Returns false when the shell isn't mounted yet so
+  /// callers can retry during cold start.
+  static bool openItemGlobal(String itemId, {String? episodeId}) {
+    final inst = _AppShellState._instance;
+    if (inst == null) return false;
+    final nav = rootNavigatorKey.currentState;
+    if (nav != null && nav.canPop()) nav.popUntil((r) => r.isFirst);
+    unawaited(inst._openItem(itemId, episodeId));
     return true;
   }
 
@@ -272,6 +298,9 @@ class _AppShellState extends State<AppShell>
   String? _glassSignature;
   bool _glassCovered = false;
   bool _glassHiddenSent = false;
+  // Slid away by scrolling down on a phone on its side, and on which tab.
+  bool _glassAway = false;
+  int _glassAwayPage = -1;
 
   // Lazily build tabs so startup on Absorbing does not initialize Home/Library
   // work until the user actually visits those tabs.
@@ -280,6 +309,7 @@ class _AppShellState extends State<AppShell>
   // Desktop workspace content-pane navigator: full-page pushes land here so
   // the sidebar and now-playing bar stay visible around them.
   final _paneNavigatorKey = GlobalKey<NavigatorState>();
+  final _barCoverKey = GlobalKey();
   late final _PaneNavigatorObserver _paneNavigatorObserver;
   final _paneAddressPages = WebAddressPages();
   bool _paneRouteOpen = false;
@@ -291,6 +321,9 @@ class _AppShellState extends State<AppShell>
   int _desktopSidebarPreferenceGeneration = 0;
   ServerTaskTracker? _serverTaskTracker;
   Timer? _serverTaskRefreshTimer;
+  Timer? _announcementTimer;
+  AuthProvider? _announcementAuth;
+  String? _announcementAccount;
   bool _refreshingServerTasks = false;
   Object? _serverTaskPollingApi;
   bool _serverTaskPollingEnabled = false;
@@ -433,6 +466,18 @@ class _AppShellState extends State<AppShell>
     });
   }
 
+  Future<void> _openItem(String itemId, String? episodeId) async {
+    if (!mounted || !await _navigateToAfterPaneReset(2)) return;
+    final key = episodeId == null ? itemId : '$itemId-$episodeId';
+    // The Absorbing page may still be building its cards after the switch.
+    for (var i = 0; i < 4; i++) {
+      await Future.delayed(Duration(milliseconds: i == 0 ? 50 : 300));
+      if (!mounted) return;
+      if (AbsorbingScreen.showCard(key)) return;
+    }
+    if (mounted && episodeId == null) showBookDetailSheet(context, itemId);
+  }
+
   void _navigateTo(int index) => unawaited(_navigateToAfterPaneReset(index));
 
   Future<bool> _preparePaneForNavigation() async {
@@ -464,18 +509,41 @@ class _AppShellState extends State<AppShell>
     }
     _ensurePageBuilt(index);
     _syncNavBarListener(index);
-    if (snappyTransitionsNotifier.value || einkModeNotifier.value) {
+    _flyPlayerCover(index);
+    if (motionLevelNotifier.value == MotionLevel.off || einkModeNotifier.value) {
       setState(() => _currentIndex = index);
       _syncPlayerOnScreen();
     } else {
+      // The page goes off toward the tab it came from and the new one comes
+      // in from the side of the tab that was picked.
+      final ahead = index > _currentIndex ? 1.0 : -1.0;
+      _slideSide = -ahead;
+      _fadeController.duration = paced(const Duration(milliseconds: 200));
       _fadeController.reverse().then((_) {
         if (!mounted) return;
+        _slideSide = ahead;
         setState(() {
           _currentIndex = index;
         });
         _syncPlayerOnScreen();
         _fadeController.forward();
       });
+    }
+  }
+
+  /// In the workspace the cover moves between the playing bar and the player.
+  void _flyPlayerCover(int index) {
+    final itemId = _player.currentItemId;
+    if (itemId == null || !_player.hasBook || !isDesktopWorkspace(context)) return;
+    final barShown = shouldShowDesktopNowPlayingBar(_currentIndex, paneRouteOpen: _paneRouteOpen);
+    final episodeId = _player.currentEpisodeId;
+    if (index == 2 && barShown) {
+      FrameWatch.opening('player from the bar');
+      PlayerCoverFlight.toPlayer(context,
+          player: _player, bar: _barCoverKey, itemId: itemId, episodeId: episodeId, pageShift: () => _laidPageShift);
+    } else if (index != 2 && (!barShown || PlayerCoverFlight.growing)) {
+      PlayerCoverFlight.toBar(context,
+          player: _player, bar: _barCoverKey, itemId: itemId, episodeId: episodeId, pageShift: () => _laidPageShift);
     }
   }
 
@@ -497,7 +565,7 @@ class _AppShellState extends State<AppShell>
     if (index < 0 || !mounted || (index == 3 && !_statsTabShown)) return;
     if (index != _currentIndex) {
       if (!await _navigateToAfterPaneReset(index)) return;
-      // The tabs fade over, so the new one is not showing yet.
+      // The tabs slide over, so the new one is not showing yet.
       for (var i = 0; i < 20 && mounted && _currentIndex != index; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 30));
       }
@@ -524,6 +592,11 @@ class _AppShellState extends State<AppShell>
       unawaited(openReaderForItem(context, readerId));
     } else if (popup == WebLocation.adminPopup) {
       _openAdminInPane();
+    } else if (WebLocation.settingsPages.contains(popup)) {
+      _settingsKey.currentState?.openAddressPage(popup);
+    } else if (popup == WebLocation.seriesScanPopup) {
+      (_paneNavigatorKey.currentState ?? Navigator.of(context))
+          .push(MaterialPageRoute<void>(builder: (_) => const UpcomingReleasesScreen()));
     }
   }
 
@@ -676,6 +749,14 @@ class _AppShellState extends State<AppShell>
     value: 1.0,
   );
 
+  // Which way the page is sliding while [_fadeController] runs: -1 toward
+  // the left, 1 in from the right.
+  double _slideSide = 0;
+  static const _slideTravel = 40.0;
+
+  // As the pages were last laid out, which is what a moving cover measures.
+  Offset _laidPageShift = Offset.zero;
+
   void _loadStartScreen() {
     PlayerSettings.getStartScreen().then((idx) {
       if (idx == 3 && !_statsTabShown) return;
@@ -693,6 +774,8 @@ class _AppShellState extends State<AppShell>
     super.initState();
     _instance = this;
     WindowBackdrop.style.addListener(_onWindowBackdropChanged);
+    colorSourceNotifier.addListener(_onColorSourceChanged);
+    CoverAccents.changes.addListener(_onColorSourceChanged);
     WindowBackdrop.frost.addListener(_onWindowBackdropChanged);
     _incomingNotifications =
         BookOrbitNotificationSocket.instance.incoming.listen(showIncomingNotificationToast);
@@ -750,12 +833,47 @@ class _AppShellState extends State<AppShell>
     expressiveNotifier.addListener(_onExpressiveChanged);
     PhoneSideways.chargerOnLeft.addListener(_onExpressiveChanged);
     PhoneSideways.listen();
+    ScreenCorner.ask();
     NativeTabBar.onSelect = _onGlassTabSelected;
     NativeTabBar.onHold = _onGlassTabHeld;
     _loadPodcastTabPrefs();
     PlayerSettings.settingsChanged.addListener(_loadPodcastTabPrefs);
+    PlayerSettings.settingsChanged.addListener(_deriveCoverScheme);
     if (!AppPlatform.lacksPhonePlugins) _showLaunchPrompts();
     _checkForUpdate();
+    // After the app has settled, so it does not land on top of a launch
+    // prompt.
+    Future.delayed(const Duration(seconds: 5), () {
+      if (mounted) _companionRound();
+    });
+    // A note posted while the app is open still turns up without leaving it.
+    _announcementTimer = Timer.periodic(const Duration(minutes: 3), (_) {
+      if (mounted && !_lifecycleBackgrounded) _companionRound();
+    });
+    _announcementAuth = context.read<AuthProvider>()..addListener(_onAccountForAnnouncements);
+    _announcementAccount = _announcementKey(_announcementAuth!);
+  }
+
+  static String _announcementKey(AuthProvider auth) => '${auth.serverUrl}|${auth.username}';
+
+  // The companion's regular round: anything new to show, and this person's
+  // books if they share what they read. Each paces itself.
+  void _companionRound() {
+    unawaited(AnnouncementPopup.check(context));
+    unawaited(CompanionReading.sync(context.read<AuthProvider>(), context.read<LibraryProvider>()));
+  }
+
+  // Switching accounts looks for that account's notes right away.
+  void _onAccountForAnnouncements() {
+    final auth = _announcementAuth;
+    if (auth == null || auth.isSignedOut) return;
+    final account = _announcementKey(auth);
+    if (account == _announcementAccount) return;
+    _announcementAccount = account;
+    CompanionService.instance.lookAgain();
+    Future.delayed(const Duration(seconds: 2), () {
+      if (mounted) _companionRound();
+    });
   }
 
   /// One after another, so they never land on top of each other.
@@ -821,6 +939,7 @@ class _AppShellState extends State<AppShell>
     _glassSignature = null;
     _glassCovered = false;
     _glassHiddenSent = false;
+    _glassAway = false;
     NativeTabBar.active.value = false;
     NativeTabBar.shownPage.value = null;
     unawaited(NativeTabBar.remove());
@@ -828,7 +947,7 @@ class _AppShellState extends State<AppShell>
 
   void _onGlassTabHeld(String id) {
     if (!mounted || !_glassNav) return;
-    HapticFeedback.mediumImpact();
+    Haptics.medium();
     unawaited(_runNavHold(id));
   }
 
@@ -866,9 +985,8 @@ class _AppShellState extends State<AppShell>
   void _syncGlassNav(
     LibraryProvider lib,
     bool podcastsShown,
-    List<NavigationDestination> destinations, {
-    Rect? side,
-  }) {
+    List<NavigationDestination> destinations,
+  ) {
     final ids = _destTabs(podcastsShown);
     final isPodcast = !podcastsShown && lib.isPodcastLibrary;
     final tabs = [
@@ -876,7 +994,9 @@ class _AppShellState extends State<AppShell>
         NativeTab(
           id: ids[i],
           title: destinations[i].label,
-          icon: _glassSymbol(ids[i], isPodcast),
+          icon: ids[i] == 'library' && _dockSelected
+              ? 'tray.and.arrow.down'
+              : _glassSymbol(ids[i], isPodcast),
         ),
     ];
     final selected = ids[_selectedDest(lib, podcastsShown)];
@@ -884,18 +1004,18 @@ class _AppShellState extends State<AppShell>
     final tint = cs.primary.toARGB32();
     final dark = cs.brightness == Brightness.dark;
     final covered = !(ModalRoute.of(context)?.isCurrent ?? true);
+    final sideways = _phoneOnItsSide(context);
     final signature = [
       for (final t in tabs) '${t.id}|${t.title}|${t.icon}',
       selected,
       tint,
       dark,
-      side,
-      PhoneSideways.chargerOnLeft.value,
     ].join(';');
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted || !_glassNav) return;
       _glassCovered = covered;
       _pushGlassHidden();
+      if (_glassAway && (covered || !sideways || _currentIndex != _glassAwayPage)) _setGlassAway(false);
       if (signature == _glassSignature) return;
       _glassSignature = signature;
       final height = await NativeTabBar.show(
@@ -903,8 +1023,6 @@ class _AppShellState extends State<AppShell>
         selected: selected,
         tintArgb: tint,
         dark: dark,
-        side: side,
-        reversed: !PhoneSideways.chargerOnLeft.value,
       );
       if (!mounted || !_glassNav) return;
       if (height == null) {
@@ -922,10 +1040,15 @@ class _AppShellState extends State<AppShell>
     });
   }
 
+  /// BookOrbit's Book Dock is a place to sort new files: it has no Home
+  /// page, and its Library tab is the Dock.
+  bool get _dockSelected =>
+      context.read<LibraryProvider>().selectedLibraryId == ApiService.bookDockLibraryId;
+
   /// The bar's slots in order, by stable tab key. Podcasts only sits there
   /// when enabled and Stats can be hidden, so slot numbers are never fixed.
   List<String> _destTabs(bool podcastsShown) => [
-        'home',
+        if (!_dockSelected) 'home',
         'library',
         if (podcastsShown) 'podcasts',
         'absorbing',
@@ -955,7 +1078,10 @@ class _AppShellState extends State<AppShell>
         lib.selectedLibraryId == _podcastTabLibraryId) {
       return tabs.indexOf('podcasts');
     }
-    final dest = tabs.indexWhere((t) => _pageForTab(t) == _currentIndex);
+    // The Dock has no Home, so the moment before Home gives way to it
+    // already counts as the Dock.
+    final page = _currentIndex == 0 && !tabs.contains('home') ? 1 : _currentIndex;
+    final dest = tabs.indexWhere((t) => _pageForTab(t) == page);
     // A page with no slot, like Stats opened while its tab is hidden, leaves
     // the bar on Settings, where the way to it lives.
     return dest >= 0 ? dest : tabs.indexOf('settings');
@@ -1026,6 +1152,8 @@ class _AppShellState extends State<AppShell>
   @override
   void dispose() {
     WindowBackdrop.style.removeListener(_onWindowBackdropChanged);
+    colorSourceNotifier.removeListener(_onColorSourceChanged);
+    CoverAccents.changes.removeListener(_onColorSourceChanged);
     WindowBackdrop.frost.removeListener(_onWindowBackdropChanged);
     WebAddress.instance.detach(this);
     if (AppPlatform.lacksPhonePlugins) {
@@ -1041,11 +1169,14 @@ class _AppShellState extends State<AppShell>
     _player.removeListener(_onPlayerChanged);
     _cast.removeListener(_onCastChanged);
     _serverTaskRefreshTimer?.cancel();
+    _announcementTimer?.cancel();
+    _announcementAuth?.removeListener(_onAccountForAnnouncements);
     _serverTaskTracker?.dispose();
     if (AppPlatform.lacksPhonePlugins) {
       _serverUpdateController.removeListener(_onServerUpdateChanged);
     }
     PlayerSettings.settingsChanged.removeListener(_loadPodcastTabPrefs);
+    PlayerSettings.settingsChanged.removeListener(_deriveCoverScheme);
     expressiveNotifier.removeListener(_onExpressiveChanged);
     NativeTabBar.onSelect = null;
     NativeTabBar.onHold = null;
@@ -1064,6 +1195,11 @@ class _AppShellState extends State<AppShell>
     }
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _onColorSourceChanged() {
+    _lastCoverItemId = null;
+    _deriveCoverScheme();
   }
 
   void _onLibraryChanged() {
@@ -1091,14 +1227,19 @@ class _AppShellState extends State<AppShell>
     if (itemId == null) {
       return false;
     }
-    if (itemId == _lastCoverItemId) return true;
+    // The app takes its color from the cover only when no color is picked.
+    if (colorSourceNotifier.value == 'manual') return false;
 
     final lib = context.read<LibraryProvider>();
     final coverUrl = lib.getCoverUrl(itemId, width: 400);
     if (coverUrl == null) {
       return false;
     }
-    _lastCoverItemId = itemId;
+    // By picture as well as book: BookOrbit shows another cover for the
+    // other cover shape, and the cards take their color from the one shown.
+    final shown = '$itemId|${CoverAccents.coverKeyOf(coverUrl).base}';
+    if (shown == _lastCoverItemId) return true;
+    _lastCoverItemId = shown;
 
     final ImageProvider provider;
     if (isLocalFilePath(coverUrl)) {
@@ -1219,9 +1360,10 @@ class _AppShellState extends State<AppShell>
     _expandedIsOpen = true;
     _syncPlayerOnScreen();
     final nav = Navigator.of(context, rootNavigator: true);
+    final still = PlayerSettings.einkMode || MediaQuery.disableAnimationsOf(context);
     await nav.push(
       AbsorbingCard.routeFromCard(itemId, _player.currentEpisodeId) ??
-          AbsorbingCard.fullScreenRoute(item, _player),
+          AbsorbingCard.fullScreenRoute(item, _player, still: still),
     );
     // Route was popped — expanded view closed
     _expandedIsOpen = false;
@@ -1243,6 +1385,12 @@ class _AppShellState extends State<AppShell>
         // schedules a frame for the new surface and the launch sits on the
         // splash screen - and that engine never saw a backgrounded state.
         WidgetsBinding.instance.scheduleForcedFrame();
+        // A window on a computer is rarely hidden, only left for another
+        // one, so coming back to it is when to look for what changed on
+        // other devices.
+        if (AppPlatform.lacksPhonePlugins && !_lifecycleBackgrounded) {
+          unawaited(SettingsSyncService().onAppForegrounded());
+        }
         _handleAppForegrounded();
         break;
       case AppLifecycleState.hidden:
@@ -1291,6 +1439,7 @@ class _AppShellState extends State<AppShell>
     // Check auto sleep in case we resumed into the window
     SleepTimerService().checkAutoSleep();
     _checkForUpdate();
+    _companionRound();
   }
 
   void _handleAppBackgrounded() {
@@ -1342,8 +1491,7 @@ class _AppShellState extends State<AppShell>
   Future<void> _checkDesktopWorkspaceCollapse() async {
     if (!mounted) return;
     final view = View.of(context);
-    final width = view.physicalSize.width / view.devicePixelRatio;
-    if (width >= kDesktopWorkspaceBreakpoint) {
+    if (workspaceLayoutTierFor(view.physicalSize / view.devicePixelRatio) != WorkspaceLayoutTier.mobile) {
       _desktopCollapseCheckScheduled = false;
       return;
     }
@@ -1351,9 +1499,9 @@ class _AppShellState extends State<AppShell>
     if (!mounted) return;
     _desktopCollapseCheckScheduled = false;
     final currentView = View.of(context);
-    final currentWidth =
-        currentView.physicalSize.width / currentView.devicePixelRatio;
-    if (allowed && currentWidth < kDesktopWorkspaceBreakpoint) {
+    final stillSmall =
+        workspaceLayoutTierFor(currentView.physicalSize / currentView.devicePixelRatio) == WorkspaceLayoutTier.mobile;
+    if (allowed && stillSmall) {
       setState(() => _desktopCollapseAllowed = true);
     }
   }
@@ -1389,6 +1537,12 @@ class _AppShellState extends State<AppShell>
 
   @override
   Widget build(BuildContext context) {
+    FrameWatch.place = const ['home', 'library', 'absorbing', 'stats', 'settings'][_currentIndex.clamp(0, 4)];
+    if (_currentIndex == 0 && _dockSelected) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _currentIndex == 0 && _dockSelected) _navigateTo(1);
+      });
+    }
     if (AppPlatform.isWeb && _addressIndex != null && _addressIndex != _currentIndex) {
       _addressIndex = _currentIndex;
       WidgetsBinding.instance.addPostFrameCallback((_) => _reportAddressTab());
@@ -1402,7 +1556,7 @@ class _AppShellState extends State<AppShell>
     return LayoutBuilder(
       builder: (context, constraints) {
         final workspaceTier = AppPlatform.lacksPhonePlugins
-            ? workspaceLayoutTierForWidth(constraints.maxWidth)
+            ? workspaceLayoutTierFor(constraints.biggest)
             : WorkspaceLayoutTier.mobile;
         final desktopRequested = workspaceTier != WorkspaceLayoutTier.mobile;
         var useDesktopWorkspace = desktopRequested;
@@ -1428,9 +1582,9 @@ class _AppShellState extends State<AppShell>
               ? _buildSideways(context)
               : Scaffold(
                   extendBody: _glassNav || _floatingNav,
-                  body: _floatingNav
+                  body: _floatingNav || _glassNav
                       ? NotificationListener<ScrollNotification>(
-                          onNotification: _onPageScroll,
+                          onNotification: _floatingNav ? _onPageScroll : _onGlassScroll,
                           child: _buildPageStack(context),
                         )
                       : _buildPageStack(context),
@@ -1601,7 +1755,8 @@ class _AppShellState extends State<AppShell>
         _libraryKey.currentState?.clearSearch();
         return;
       }
-      if (_currentIndex != 0) _navigateTo(0);
+      final first = _dockSelected ? 1 : 0;
+      if (_currentIndex != first) _navigateTo(first);
       return;
     }
 
@@ -1635,14 +1790,25 @@ class _AppShellState extends State<AppShell>
   final GlobalKey _pageStackKey = GlobalKey();
 
   Widget _buildPageStack(BuildContext context) {
-    return FadeTransition(
+    // The page is drawn once and the picture of it moved and faded, so a
+    // heavy page like the player isn't drawn again on every frame.
+    return AnimatedBuilder(
       key: _pageStackKey,
-      opacity: _fadeController,
-      child: IndexedStack(
-        index: _currentIndex,
-        children: List<Widget>.generate(
-          _pages.length,
-          (i) => _pages[i] ?? const SizedBox.shrink(),
+      animation: _fadeController,
+      builder: (context, child) {
+        final away = 1 - Curves.easeOutCubic.transform(_fadeController.value);
+        return Transform.translate(offset: _laidPageShift = Offset(_slideSide * _slideTravel * away, 0), child: child);
+      },
+      child: FadeTransition(
+        opacity: _fadeController,
+        child: RepaintBoundary(
+          child: IndexedStack(
+            index: _currentIndex,
+            children: List<Widget>.generate(
+              _pages.length,
+              (i) => _pages[i] ?? const SizedBox.shrink(),
+            ),
+          ),
         ),
       ),
     );
@@ -1720,6 +1886,7 @@ class _AppShellState extends State<AppShell>
               player: _player,
               library: lib,
               onOpenNowPlaying: _switchToAbsorbing,
+              coverKey: _barCoverKey,
             )
           : null,
     );
@@ -1740,7 +1907,7 @@ class _AppShellState extends State<AppShell>
         lib.selectedLibrary?['name'] as String? ?? l.libraryFallback;
     final username = auth.username?.trim();
     final accountName = username == null || username.isEmpty
-        ? 'Account'
+        ? l.workspaceAccount
         : username;
     final serverUrl = auth.serverUrl ?? '';
     final parsedServer = Uri.tryParse(serverUrl);
@@ -1945,6 +2112,54 @@ class _AppShellState extends State<AppShell>
                 ],
               ),
             ),
+            // The way out of full screen on every tab. It takes its room
+            // from the rail above, so the rows under it stay where they are.
+            if (FullScreen.supported)
+              ValueListenableBuilder<bool>(
+                valueListenable: FullScreen.active,
+                builder: (context, on, _) => AnimatedSize(
+                  duration: PlayerSettings.einkMode || MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : paced(const Duration(milliseconds: 220)),
+                  curve: Curves.easeOutCubic,
+                  alignment: Alignment.topCenter,
+                  child: !on
+                      ? const SizedBox(width: double.infinity)
+                      : Padding(
+                          key: const ValueKey('desktop-sidebar-leave-full-screen'),
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: extended
+                              ? TextButton(
+                                  onPressed: FullScreen.exit,
+                                  style: TextButton.styleFrom(
+                                    alignment: Alignment.centerLeft,
+                                    minimumSize: const Size.fromHeight(48),
+                                    padding: EdgeInsets.zero,
+                                    foregroundColor: cs.onSurfaceVariant,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      const SizedBox(
+                                        width: 48,
+                                        child: Icon(Icons.fullscreen_exit_rounded, size: 24),
+                                      ),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: Text(l.fullScreenLeave, maxLines: 1, softWrap: false, overflow: TextOverflow.clip),
+                                      ),
+                                    ],
+                                  ),
+                                )
+                              : Tooltip(
+                                  message: l.fullScreenLeave,
+                                  child: IconButton(
+                                    onPressed: FullScreen.exit,
+                                    icon: const Icon(Icons.fullscreen_exit_rounded),
+                                  ),
+                                ),
+                        ),
+                ),
+              ),
             if (showAdmin)
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -1960,6 +2175,7 @@ class _AppShellState extends State<AppShell>
                           alignment: Alignment.centerLeft,
                           minimumSize: const Size.fromHeight(48),
                           padding: EdgeInsets.zero,
+                          foregroundColor: cs.onSurfaceVariant,
                         ),
                         // The icon sits in the rail's own icon column and the
                         // name starts where the rail's names do.
@@ -2183,7 +2399,16 @@ class _AppShellState extends State<AppShell>
       _libraryKey.currentState?.clearSearch();
       return;
     }
-    _syncTabLibrary(dest, podcastsShown);
+    final tabs = _destTabs(podcastsShown);
+    _syncTabLibrary(
+      switch (tabs[dest.clamp(0, tabs.length - 1)]) {
+        'home' => 0,
+        'library' => 1,
+        'podcasts' => 2,
+        _ => -1,
+      },
+      podcastsShown,
+    );
     _navigateToPrepared(page);
     if (page >= 0 && page <= 3) _refreshDataForTab(page);
   }
@@ -2211,6 +2436,39 @@ class _AppShellState extends State<AppShell>
     return false;
   }
 
+  static bool _phoneOnItsSide(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    return size.width > size.height && size.shortestSide < 600;
+  }
+
+  /// On a phone on its side the system's tab bar slides away while a page
+  /// scrolls down, to give the page the room, and comes back as it scrolls
+  /// up or reaches the top.
+  bool _onGlassScroll(ScrollNotification n) {
+    if (n.metrics.axis != Axis.vertical || _currentIndex == 2 || !_phoneOnItsSide(context)) return false;
+    final m = n.metrics;
+    if (n is OverscrollNotification) {
+      if (n.overscroll < 0) _setGlassAway(false);
+    } else if (n is ScrollUpdateNotification) {
+      final delta = n.scrollDelta ?? 0;
+      if (m.pixels <= m.minScrollExtent) {
+        _setGlassAway(false);
+      } else if (m.pixels < m.maxScrollExtent) {
+        // The bounce past the end of a list isn't a scroll back up.
+        if (delta > 6 && m.pixels > m.minScrollExtent + 40) _setGlassAway(true);
+        if (delta < -6) _setGlassAway(false);
+      }
+    }
+    return false;
+  }
+
+  void _setGlassAway(bool away) {
+    if (away == _glassAway) return;
+    _glassAway = away;
+    _glassAwayPage = _currentIndex;
+    unawaited(NativeTabBar.setAway(away));
+  }
+
   /// On its side a phone keeps its tabs at the charger end, and the page has
   /// the rest of the screen.
   Widget _buildSideways(BuildContext context) {
@@ -2221,7 +2479,6 @@ class _AppShellState extends State<AppShell>
     final podcastsShown = _podcastsShown(lib);
     final destinations = _buildDestinations(context, podcastsShown);
     final bar = PhoneSideways.tabBar(mq.size, mq.padding);
-    if (_glassNav) _syncGlassNav(lib, podcastsShown, destinations, side: bar);
     final still = einkModeNotifier.value || MediaQuery.disableAnimationsOf(context);
     return Scaffold(
       resizeToAvoidBottomInset: false,
@@ -2235,15 +2492,14 @@ class _AppShellState extends State<AppShell>
             ),
             child: SidewaysScope(padding: mq.padding, child: _buildPageStack(context)),
           ),
-          if (!_glassNav)
-            Positioned.fromRect(
+          Positioned.fromRect(
               rect: bar,
               // Out of the way of the card growing over the whole screen.
               child: ValueListenableBuilder<bool>(
                 valueListenable: _playerOpen,
                 builder: (context, open, child) => AnimatedSlide(
-                  offset: Offset(open ? (PhoneSideways.chargerOnLeft.value ? -2 : 2) : 0, 0),
-                  duration: still ? Duration.zero : const Duration(milliseconds: 320),
+                  offset: Offset(open ? (PhoneSideways.tabsOnLeft ? -2 : 2) : 0, 0),
+                  duration: still ? Duration.zero : paced(const Duration(milliseconds: 320)),
                   curve: open ? Curves.easeInCubic : Curves.easeOutCubic,
                   child: child,
                 ),
@@ -2253,7 +2509,7 @@ class _AppShellState extends State<AppShell>
                   destinations: destinations,
                   onSelected: (dest) => _selectDestination(dest, podcastsShown),
                   onLongPress: (slot) {
-                    HapticFeedback.mediumImpact();
+                    Haptics.medium();
                     unawaited(_runNavHold(_tabForSlot(slot, destinations.length)));
                   },
                 ),
@@ -2335,7 +2591,7 @@ class _AppShellState extends State<AppShell>
         compact: isPhoneLandscape,
         onSelected: (dest) => _selectDestination(dest, podcastsShown),
         onLongPress: (slot) {
-          HapticFeedback.mediumImpact();
+          Haptics.medium();
           unawaited(_runNavHold(_tabForSlot(slot, destinations.length)));
         },
       );
@@ -2404,7 +2660,7 @@ class _AppShellState extends State<AppShell>
     final width = MediaQuery.sizeOf(context).width - inset.left - inset.right;
     if (width <= 0 || destCount <= 0) return;
     final slot = ((dx - inset.left) / (width / destCount)).floor().clamp(0, destCount - 1);
-    HapticFeedback.mediumImpact();
+    Haptics.medium();
     unawaited(_runNavHold(_tabForSlot(slot, destCount)));
   }
 
@@ -2977,8 +3233,8 @@ class _AppShellState extends State<AppShell>
       return;
     }
     final lib = context.read<LibraryProvider>();
-    final coverUrl = lib.getCoverUrl(itemId);
     final episode = item['recentEpisode'] as Map<String, dynamic>?;
+    final coverUrl = lib.getCoverUrl(episodeKeyFor(itemId, episode?['id'] as String?));
     if (episode != null) {
       final media = item['media'] as Map<String, dynamic>? ?? {};
       final metadata = media['metadata'] as Map<String, dynamic>? ?? {};
@@ -3068,29 +3324,39 @@ class _AppShellState extends State<AppShell>
     // With the dedicated Podcasts tab, Home/Library always wear their book
     // labels - the podcast library being selected must not morph them.
     final isPodcast = !podcastsShown && lib.isPodcastLibrary;
+    final dock = lib.selectedLibraryId == ApiService.bookDockLibraryId;
 
     // tooltip: '' everywhere: the default label Tooltip registers its own
     // long-press recognizer, which silently wins the gesture arena over the
     // bar-level long-press handler (quick actions per slot).
     return [
-      NavigationDestination(
-        icon: Icon(isPodcast ? Icons.explore_outlined : Icons.home_outlined),
-        selectedIcon: Icon(
-          isPodcast ? Icons.explore_rounded : Icons.home_rounded,
+      if (!dock)
+        NavigationDestination(
+          icon: Icon(isPodcast ? Icons.explore_outlined : Icons.home_outlined),
+          selectedIcon: Icon(
+            isPodcast ? Icons.explore_rounded : Icons.home_rounded,
+          ),
+          label: isPodcast ? l.appShellDiscoverTab : l.appShellHomeTab,
+          tooltip: '',
         ),
-        label: isPodcast ? l.appShellDiscoverTab : l.appShellHomeTab,
-        tooltip: '',
-      ),
-      NavigationDestination(
-        icon: Icon(
-          isPodcast ? Icons.podcasts_outlined : Icons.library_books_outlined,
+      if (dock)
+        NavigationDestination(
+          icon: const Icon(Icons.move_to_inbox_outlined),
+          selectedIcon: const Icon(Icons.move_to_inbox_rounded),
+          label: l.appShellDockTab,
+          tooltip: '',
+        )
+      else
+        NavigationDestination(
+          icon: Icon(
+            isPodcast ? Icons.podcasts_outlined : Icons.library_books_outlined,
+          ),
+          selectedIcon: Icon(
+            isPodcast ? Icons.podcasts_rounded : Icons.library_books_rounded,
+          ),
+          label: isPodcast ? l.appShellShowsTab : l.appShellLibraryTab,
+          tooltip: '',
         ),
-        selectedIcon: Icon(
-          isPodcast ? Icons.podcasts_rounded : Icons.library_books_rounded,
-        ),
-        label: isPodcast ? l.appShellShowsTab : l.appShellLibraryTab,
-        tooltip: '',
-      ),
       if (podcastsShown)
         NavigationDestination(
           icon: const Icon(Icons.podcasts_outlined),
