@@ -42,13 +42,22 @@ class CardDualProgressBar extends StatefulWidget {
   /// Buttons at either end of the chapter bar, as tall as the bar.
   final Widget? chapterLeading;
   final Widget? chapterTrailing;
-  const CardDualProgressBar({super.key, required this.player, required this.accent, required this.isActive, required this.staticProgress, required this.staticDuration, required this.chapters, this.showBookBar = true, this.showChapterBar = true, this.chapterName, this.chapterIndex = 0, this.totalChapters = 0, this.itemId, this.compact = false, this.showBookPercentage = false, this.showCenterPercent = false, this.libraryId, this.grow = 0, this.edgeAlign, this.grownInset = 24, this.chapterLeading, this.chapterTrailing});
+  /// Draw the chapter bar as the combined chapter timeline: every chapter as a
+  /// segment, the playing one zoomed in with a wavy progress line.
+  final bool combined;
+  const CardDualProgressBar({super.key, required this.player, required this.accent, required this.isActive, required this.staticProgress, required this.staticDuration, required this.chapters, this.showBookBar = true, this.showChapterBar = true, this.chapterName, this.chapterIndex = 0, this.totalChapters = 0, this.itemId, this.compact = false, this.showBookPercentage = false, this.showCenterPercent = false, this.libraryId, this.grow = 0, this.edgeAlign, this.grownInset = 24, this.chapterLeading, this.chapterTrailing, this.combined = false});
   @override State<CardDualProgressBar> createState() => _CardDualProgressBarState();
 }
 
-class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsBindingObserver {
+class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+  // Moves the combined chapter bar when the playing chapter changes.
+  late final AnimationController _zoom = AnimationController(vsync: this, duration: const Duration(milliseconds: 420), value: 1);
+  int? _shownChapter;
+  int? _fromChapter;
+  bool _zoomPending = false;
   double? _chapterDragValue;
   double? _bookDragValue;
+  bool _combinedDragOk = false;
   double _bookDragStartDy = 0;
   double _chapterDragStartDy = 0;
   double _bookScrubSpeed = 1.0;
@@ -256,6 +265,7 @@ class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsB
     _posSub?.cancel();
     _smoothTicker?.cancel();
     _tickNotifier.dispose();
+    _zoom.dispose();
     super.dispose();
   }
 
@@ -385,6 +395,17 @@ class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsB
           fontFeatures: const [FontFeature.tabularFigures()],
         );
 
+        final rawChapterName = resolvedChapterName ??
+            (chapterUnresolved ? null : widget.chapterName);
+        final chapterIdxShown = resolvedChapterIdx >= 0 ? resolvedChapterIdx : widget.chapterIndex;
+        final chapterTitle = rawChapterName != null
+            ? _smartChapterName(l, rawChapterName, chapterIdxShown, widget.totalChapters)
+            : null;
+        final combinedActive = widget.combined &&
+            widget.showChapterBar &&
+            chapterSource.isNotEmpty &&
+            resolvedChapterIdx >= 0;
+
         return Padding(
           padding: EdgeInsets.symmetric(horizontal: 24 + (widget.grownInset - 24) * (widget.edgeAlign ?? widget.grow)),
           child: Column(children: [
@@ -489,7 +510,12 @@ class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsB
             // Chapter bar
             if (widget.showChapterBar) ...[
             // ── Chapter pill-scrubber ──
-            SizedBox(height: (widget.compact ? 22 : 30) + 8 * widget.grow, child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            if (combinedActive && chapterTitle != null)
+              Padding(
+                padding: EdgeInsets.only(bottom: widget.compact ? 4 : 8),
+                child: _ChapterTitleChip(title: chapterTitle, accent: widget.accent, grow: widget.grow),
+              ),
+            SizedBox(height: combinedActive ? (widget.compact ? 34 : 40) + 8 * widget.grow : (widget.compact ? 22 : 30) + 8 * widget.grow, child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               if (widget.chapterLeading != null) ...[widget.chapterLeading!, const SizedBox(width: 5)],
               Expanded(child: LayoutBuilder(builder: (_, cons) {
               final w = cons.maxWidth;
@@ -506,6 +532,90 @@ class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsB
                   : null;
               final chapterInteractive =
                   active && _scrubberMode.allowsChapterSeeking;
+
+              if (combinedActive) {
+                final barH = (widget.compact ? 34.0 : 40.0) + 8 * widget.grow;
+                final geo = ChapterBarGeometry(
+                  width: w,
+                  count: chapterSource.length,
+                  active: resolvedChapterIdx,
+                );
+                if (_shownChapter != resolvedChapterIdx) {
+                  if (_shownChapter != null && !MediaQuery.disableAnimationsOf(context) && !PlayerSettings.einkMode) {
+                    _fromChapter = _shownChapter;
+                    _zoomPending = true;
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (!mounted) return;
+                      _zoomPending = false;
+                      _zoom.forward(from: 0);
+                    });
+                  }
+                  _shownChapter = resolvedChapterIdx;
+                }
+                final canSeek = active && (_scrubberMode.allowsChapterSeeking || _scrubberMode.allowsBookSeeking);
+                double chapterStartOf(int i) =>
+                    ((chapterSource[i] as Map<String, dynamic>)['start'] as num?)?.toDouble() ?? 0;
+                return Semantics(
+                  label: chName ?? '',
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onHorizontalDragStart: canSeek ? (d) {
+                      _combinedDragOk = geo.hitsActive(d.localPosition.dx);
+                      if (!_combinedDragOk) return;
+                      _chapterDragStartDy = d.localPosition.dy;
+                      _chapterScrubSpeed = 1.0;
+                      setState(() => _chapterDragValue = geo.fractionAt(d.localPosition.dx));
+                    } : null,
+                    onHorizontalDragUpdate: canSeek ? (d) {
+                      if (!_combinedDragOk) return;
+                      _chapterScrubSpeed = _scrubScale((d.localPosition.dy - _chapterDragStartDy).abs());
+                      setState(() => _chapterDragValue = ((_chapterDragValue ?? chapterProgress) + d.delta.dx / geo.activeWidth * _chapterScrubSpeed).clamp(0.0, 1.0));
+                    } : null,
+                    onHorizontalDragEnd: canSeek ? (_) {
+                      if (_chapterDragValue != null) {
+                        _doSeek(((chapterStart + _chapterDragValue! * chapterDur) * 1000).round());
+                      }
+                      _combinedDragOk = false;
+                      setState(() => _chapterDragValue = null);
+                    } : null,
+                    onHorizontalDragCancel: () { _combinedDragOk = false; if (_chapterDragValue != null) setState(() => _chapterDragValue = null); },
+                    onTapUp: canSeek ? (d) {
+                      final x = d.localPosition.dx;
+                      if (geo.hitsActive(x)) {
+                        _doSeek(((chapterStart + geo.fractionAt(x) * chapterDur) * 1000).round());
+                      } else {
+                        _doSeek((chapterStartOf(geo.chapterAt(x)) * 1000).round());
+                      }
+                    } : null,
+                    child: RepaintBoundary(child: AnimatedBuilder(
+                      animation: _zoom,
+                      builder: (_, __) {
+                        final moving = _fromChapter != null && (_zoomPending || _zoom.isAnimating);
+                        return PlayingWave(
+                          enabled: wave,
+                          playing: isPlaying,
+                          builder: (_, strength, phase) => CustomPaint(
+                            size: Size(w, barH),
+                            painter: CombinedChapterBarPainter(
+                              geometry: geo,
+                              from: moving
+                                  ? ChapterBarGeometry(width: w, count: chapterSource.length, active: _fromChapter!)
+                                  : null,
+                              t: _zoomPending ? 0 : _zoom.value,
+                              progress: p,
+                              accent: widget.accent,
+                              track: cs.onSurface,
+                              isDragging: isDragging,
+                              waveStrength: strength,
+                              wavePhase: phase,
+                            ),
+                          ),
+                        );
+                      },
+                    )),
+                  ),
+                );
+              }
 
               return GestureDetector(
                 behavior: HitTestBehavior.opaque,
@@ -552,24 +662,51 @@ class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsB
               if (widget.chapterTrailing != null) ...[const SizedBox(width: 5), widget.chapterTrailing!],
             ])),
             // Time labels below pill — update during drag
-            Padding(padding: EdgeInsets.only(top: widget.compact ? 1 : 3), child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(_fmt(_chapterDragValue != null ? (_chapterDragValue! * chapterDur) / speedDiv : chapterElapsed),
-                  style: tt.labelSmall?.copyWith(
-                    color: _chapterDragValue != null ? widget.accent : cs.onSurface.withValues(alpha: 0.54),
-                    fontSize: 11 * _progressTextScale, fontWeight: FontWeight.w600,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    shadows: [Shadow(color: Theme.of(context).brightness == Brightness.dark ? Colors.black.withValues(alpha: 0.5) : Colors.white.withValues(alpha: 0.5), blurRadius: 3)])),
-                if (_chapterDragValue != null && _chapterScrubSpeed < 1.0) Text(_scrubSpeedLabel(l, _chapterScrubSpeed), style: tt.labelSmall?.copyWith(color: widget.accent, fontSize: 11, fontWeight: FontWeight.w500)),
-                Text('-${_fmt(_chapterDragValue != null ? ((1.0 - _chapterDragValue!) * chapterDur) / speedDiv : chapterRemaining)}',
-                  style: tt.labelSmall?.copyWith(
-                    color: _chapterDragValue != null ? widget.accent : cs.onSurface.withValues(alpha: 0.5),
-                    fontSize: 11 * _progressTextScale, fontWeight: FontWeight.w500,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    shadows: [Shadow(color: Theme.of(context).brightness == Brightness.dark ? Colors.black.withValues(alpha: 0.5) : Colors.white.withValues(alpha: 0.5), blurRadius: 3)])),
-              ],
-            )),
+            Padding(padding: EdgeInsets.only(top: widget.compact ? 1 : 3), child: Builder(builder: (context) {
+              final dragging = _chapterDragValue != null;
+              final shadows = [Shadow(color: (Theme.of(context).brightness == Brightness.dark ? Colors.black : Colors.white).withValues(alpha: 0.5), blurRadius: 3)];
+              final elapsedLabel = Text(_fmt(dragging ? (_chapterDragValue! * chapterDur) / speedDiv : chapterElapsed),
+                style: tt.labelSmall?.copyWith(
+                  color: dragging ? widget.accent : cs.onSurface.withValues(alpha: 0.54),
+                  fontSize: 11 * _progressTextScale, fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  shadows: shadows));
+              final remainingLabel = Text('-${_fmt(dragging ? ((1.0 - _chapterDragValue!) * chapterDur) / speedDiv : chapterRemaining)}',
+                style: tt.labelSmall?.copyWith(
+                  color: dragging ? widget.accent : cs.onSurface.withValues(alpha: 0.5),
+                  fontSize: 11 * _progressTextScale, fontWeight: FontWeight.w500,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  shadows: shadows));
+              final scrubLabel = dragging && _chapterScrubSpeed < 1.0
+                  ? Text(_scrubSpeedLabel(l, _chapterScrubSpeed), style: tt.labelSmall?.copyWith(color: widget.accent, fontSize: 11, fontWeight: FontWeight.w500))
+                  : null;
+              if (!combinedActive || totalDur <= 0) {
+                return Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [elapsedLabel, if (scrubLabel != null) scrubLabel, remainingLabel],
+                );
+              }
+              // The whole book: how far in, and time left at the current speed.
+              // It follows the finger while scrubbing.
+              final bookPos = (dragging ? chapterStart + _chapterDragValue! * chapterDur : posS).clamp(0.0, totalDur);
+              final bookLabel = Text(
+                '${(bookPos / totalDur * 100).floor()}% • ${_fmt((totalDur - bookPos) / speedDiv)}',
+                maxLines: 1,
+                style: tt.labelSmall?.copyWith(
+                  color: cs.onSurface.withValues(alpha: 0.7),
+                  fontSize: 11 * _progressTextScale, fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  shadows: shadows));
+              // Equal sides hold the middle in place whatever the chapter
+              // times do, and equal-width digits keep the text itself still.
+              return Row(children: [
+                Expanded(child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerLeft, child: elapsedLabel)),
+                const SizedBox(width: 6),
+                scrubLabel ?? bookLabel,
+                const SizedBox(width: 6),
+                Expanded(child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerRight, child: remainingLabel)),
+              ]);
+            })),
             ], // end showChapterBar
           ]),
         );
@@ -596,6 +733,292 @@ class _CardDualProgressBarState extends State<CardDualProgressBar> with WidgetsB
       return l.cardProgressChapterPrefix(trimmed);
     }
     return trimmed;
+  }
+}
+
+// ─── COMBINED CHAPTER BAR ────────────────────────────────────
+
+/// Where each part of the combined chapter bar sits. Up to [window] chapters
+/// either side of the playing one are small tappable segments; everything
+/// further out is folded into one dim "+N" block at each end. The room for the
+/// playing chapter is the same whatever the number of chapters.
+class ChapterBarGeometry {
+  static const int window = 3;
+  final double width;
+  final int count;
+  final int active;
+  late final double scale;
+  late final double segW;
+  late final double gap;
+  late final double restW;
+  late final double sideGap;
+  late final double activeLeft;
+  late final double activeWidth;
+
+  ChapterBarGeometry({required this.width, required this.count, required this.active}) {
+    double side(double k) => (22 * k) + (8 * k + 2 * k) * window + 4 * k;
+    // The playing chapter keeps at least 45% of the bar on narrow screens.
+    scale = side(1) * 2 <= width * 0.55 ? 1.0 : (width * 0.55 / (side(1) * 2)).clamp(0.4, 1.0);
+    segW = 8 * scale;
+    gap = 2 * scale;
+    restW = 22 * scale;
+    sideGap = 4 * scale;
+    activeLeft = side(scale);
+    activeWidth = width - 2 * activeLeft;
+  }
+
+  double get _stride => segW + gap;
+  int get before => active;
+  int get after => count - active - 1;
+  int get hiddenBefore => max(0, before - window);
+  int get hiddenAfter => max(0, after - window);
+  double get activeRight => activeLeft + activeWidth;
+
+  /// The x range of chapter [i] while it is a segment, null when it is the
+  /// playing chapter or folded into a rest block.
+  (double, double)? slot(int i) {
+    final d = i - active;
+    if (d == 0 || d.abs() > window) return null;
+    if (d < 0) {
+      final r = activeLeft - sideGap - (-d - 1) * _stride;
+      return (r - segW, r);
+    }
+    final l = activeRight + sideGap + (d - 1) * _stride;
+    return (l, l + segW);
+  }
+
+  /// The x range of the rest block on one side.
+  (double, double) rest(bool left) {
+    if (left) {
+      final r = activeLeft - sideGap - window * _stride;
+      return (r - restW + gap, r);
+    }
+    final l = activeRight + sideGap + window * _stride;
+    return (l, l + restW - gap);
+  }
+
+  bool hitsActive(double x) => x >= activeLeft - 8 && x <= activeRight + 8;
+  double fractionAt(double x) => ((x - activeLeft) / activeWidth).clamp(0.0, 1.0);
+
+  /// The chapter a tap at [x] outside the playing one lands on.
+  int chapterAt(double x) {
+    if (x < activeLeft) {
+      final (_, rr) = rest(true);
+      if (hiddenBefore > 0 && x <= rr + gap / 2) {
+        // The block takes you to the nearest chapter it has folded away.
+        return (active - window - 1).clamp(0, count - 1);
+      }
+      final d = ((activeLeft - sideGap - x) / _stride).floor() + 1;
+      return (active - d.clamp(1, window)).clamp(0, count - 1);
+    }
+    final (rl, _) = rest(false);
+    if (hiddenAfter > 0 && x >= rl - gap / 2) {
+      return (active + window + 1).clamp(0, count - 1);
+    }
+    final d = ((x - activeRight - sideGap) / _stride).floor() + 1;
+    return (active + d.clamp(1, window)).clamp(0, count - 1);
+  }
+}
+
+class CombinedChapterBarPainter extends CustomPainter {
+  final ChapterBarGeometry geometry;
+  /// The layout the bar is moving away from, and how far along it is (0..1).
+  final ChapterBarGeometry? from;
+  final double t;
+  final double progress;
+  final Color accent;
+  final Color track;
+  final bool isDragging;
+  final double waveStrength;
+  final double wavePhase;
+
+  CombinedChapterBarPainter({
+    required this.geometry,
+    this.from,
+    this.t = 1,
+    required this.progress,
+    required this.accent,
+    required this.track,
+    required this.isDragging,
+    required this.waveStrength,
+    required this.wavePhase,
+  });
+
+  static double _lerp(double a, double b, double t) => a + (b - a) * t;
+
+  void _rest(Canvas canvas, double h, bool left, ChapterBarGeometry g, double alpha) {
+    final n = left ? g.hiddenBefore : g.hiddenAfter;
+    if (n <= 0 || alpha <= 0) return;
+    final cy = h / 2;
+    final segH = h * 0.42;
+    final (l, r) = g.rest(left);
+    final base = left ? 0.85 : 0.22;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(Rect.fromLTRB(l, cy - segH / 2, r, cy + segH / 2), Radius.circular(segH / 2)),
+      Paint()..color = accent.withValues(alpha: base * alpha * 0.6),
+    );
+    final tp = TextPainter(
+      text: TextSpan(
+        text: '+$n',
+        style: TextStyle(
+          fontSize: max(8.0, 10 * g.scale),
+          fontWeight: FontWeight.w700,
+          color: track.withValues(alpha: 0.75 * alpha),
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout(maxWidth: r - l);
+    tp.paint(canvas, Offset((l + r) / 2 - tp.width / 2, cy - tp.height / 2));
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final h = size.height;
+    final cy = h / 2;
+    final g = geometry;
+    final f = from;
+    final e = f == null ? 1.0 : Curves.easeInOutCubic.transform(t.clamp(0.0, 1.0));
+    final segH = h * 0.42;
+    final segRadius = Radius.circular(segH / 2);
+
+    for (int i = 0; i < g.count; i++) {
+      final cur = g.slot(i);
+      (double, double)? prev;
+      if (f != null) {
+        prev = i == f.active ? (f.activeLeft, f.activeRight) : f.slot(i);
+      }
+      double l, r, alpha = 1;
+      if (i == g.active) {
+        // The chapter that has just become the playing one grows out of its
+        // segment while the playing bar fades in over it.
+        if (prev == null || e >= 1) continue;
+        l = _lerp(prev.$1, g.activeLeft, e);
+        r = _lerp(prev.$2, g.activeRight, e);
+        alpha = 1 - e;
+      } else if (cur != null && prev != null) {
+        l = _lerp(prev.$1, cur.$1, e);
+        r = _lerp(prev.$2, cur.$2, e);
+      } else if (cur != null) {
+        // Coming out of the rest block.
+        final (rl, rr) = g.rest(i < g.active);
+        final mid = (rl + rr) / 2;
+        l = _lerp(f == null ? cur.$1 : mid, cur.$1, e);
+        r = _lerp(f == null ? cur.$2 : mid, cur.$2, e);
+        alpha = f == null ? 1 : e;
+      } else if (prev != null && f != null) {
+        // Folding into the rest block.
+        final (rl, rr) = g.rest(i < g.active);
+        final mid = (rl + rr) / 2;
+        l = _lerp(prev.$1, mid, e);
+        r = _lerp(prev.$2, mid, e);
+        alpha = 1 - e;
+      } else {
+        continue;
+      }
+      if (r - l < 0.3 || alpha <= 0) continue;
+      final base = i < g.active ? 0.85 : 0.22;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(Rect.fromLTRB(l, cy - segH / 2, r, cy + segH / 2), segRadius),
+        Paint()..color = accent.withValues(alpha: base * alpha),
+      );
+    }
+    _rest(canvas, h, true, g, 1);
+    _rest(canvas, h, false, g, 1);
+
+    // The playing chapter: a wavy line for what has played, a straight one for
+    // what is left, and a handle between them.
+    final activeAlpha = f == null ? 1.0 : e;
+    if (activeAlpha <= 0) return;
+    canvas.saveLayer(null, Paint()..color = Color.fromARGB((activeAlpha * 255).round(), 255, 255, 255));
+    const pad = 4.0;
+    final left = g.activeLeft + pad;
+    final right = g.activeRight - pad;
+    final w = right - left;
+    final p = progress.clamp(0.0, 1.0);
+    const handleGap = 7.0;
+    final handleW = isDragging ? 3.0 : 5.0;
+    final x = left + p * w;
+    const stroke = 6.0;
+
+    final restStart = x + handleGap;
+    if (right - restStart > 1) {
+      canvas.drawLine(
+        Offset(restStart, cy),
+        Offset(right, cy),
+        Paint()
+          ..color = accent.withValues(alpha: 0.3)
+          ..strokeWidth = stroke * 0.7
+          ..strokeCap = StrokeCap.round,
+      );
+    }
+    final playedEnd = x - handleGap;
+    if (playedEnd > left) {
+      final amp = (isDragging ? 2.0 : 3.5) * waveStrength;
+      final line = Paint()
+        ..color = accent
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = stroke
+        ..strokeCap = StrokeCap.round;
+      if (amp < 0.05) {
+        canvas.drawLine(Offset(left, cy), Offset(playedEnd, cy), line);
+      } else {
+        const wavelength = 30.0;
+        final path = Path()..moveTo(left, cy);
+        for (double px = left; px <= playedEnd; px += 1.5) {
+          final damp = ((px - left) / 18).clamp(0.0, 1.0) * ((playedEnd - px) / 18).clamp(0.0, 1.0);
+          path.lineTo(px, cy + sin((px - left) / wavelength * 2 * pi - wavePhase) * amp * damp);
+        }
+        path.lineTo(playedEnd, cy);
+        canvas.drawPath(path, line);
+      }
+    }
+    // Stop mark at the end of the line.
+    canvas.drawCircle(Offset(right - 1, cy), 1.6, Paint()..color = accent.withValues(alpha: 0.7));
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(center: Offset(x, cy), width: handleW, height: h * 0.85),
+        Radius.circular(handleW / 2),
+      ),
+      Paint()..color = accent,
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant CombinedChapterBarPainter old) => true;
+}
+
+/// The chapter's title in a small chip above the combined bar.
+class _ChapterTitleChip extends StatelessWidget {
+  final String title;
+  final Color accent;
+  final double grow;
+  const _ChapterTitleChip({required this.title, required this.accent, required this.grow});
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 520),
+      padding: EdgeInsets.symmetric(horizontal: 14, vertical: 4 + 2 * grow),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Text(
+        title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        textAlign: TextAlign.center,
+        style: TextStyle(
+          color: cs.onSurface.withValues(alpha: 0.92),
+          fontWeight: FontWeight.w600,
+          fontSize: 12 + 1.5 * grow,
+          letterSpacing: 0.2,
+        ),
+      ),
+    );
   }
 }
 

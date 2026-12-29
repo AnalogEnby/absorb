@@ -1,0 +1,50 @@
+name: Fork iOS build check
+
+# Builds the iOS app for the simulator, without signing, from any branch of
+# this fork, and runs the unit tests on macOS. This shows the change compiles
+# for iOS; it does not put the app on a device.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch to build"
+        required: true
+        default: feature/download-speed-eta
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Select latest Xcode
+        run: |
+          LATEST_XCODE=$(ls /Applications/ | grep -E '^Xcode_[0-9]+(\.[0-9]+)?(\.app)?$' | sort -V | tail -1)
+          sudo xcode-select -s "/Applications/$LATEST_XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Read Flutter version
+        id: flutter
+        run: echo "version=$(cat .flutter-version)" >> "$GITHUB_OUTPUT"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ steps.flutter.outputs.version }}
+          channel: stable
+          cache: true
+
+      - name: Unit tests
+        run: flutter test
+
+      - name: Build for iOS without signing
+        run: |
+          flutter build ios --release --no-codesign --verbose > build-ios.log 2>&1 || {
+            grep -nE "error|Error|xcodebuild|exit code" build-ios.log | tail -80
+            exit 1
+          }
+          tail -5 build-ios.log
